@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 // ══ 卸载 App：一台机器上装着什么，以及哪几处数据确实属于某一个 App ══
 //
@@ -43,6 +44,10 @@ public struct AppInventory: Sendable {
     public var tokens: Set<String>
     /// 包名本身。残留页最后那道分段判断要拿它比对。
     public var bundleIDs: Set<String>
+    /// 已装 App 签名里的开发商 Team ID。没签名、adhoc 签名、系统自带的那批没有，就不进。
+    /// **只有残留页读它**：名字带 Team ID 前缀的目录（第三方 App 的组容器多是这个形状）是那一家
+    /// 开发商的 App 建的，同一家还有 App 装着，它就不算没主。
+    public var teamIDs: Set<String>
 
     public var appCount: Int { apps.count }
 
@@ -72,12 +77,35 @@ public struct AppInventory: Sendable {
     }
 }
 
-func stripTeamID(_ s: String) -> String {
+/// `ABC1234567.com.foo.bar` 那种带开发商 Team ID 的名字：返回前十位，不是这种形状就返回 nil。
+func teamIDPrefix(_ s: String) -> String? {
     if s.count > 11, s[s.index(s.startIndex, offsetBy: 10)] == ".",
        s.prefix(10).allSatisfy({ $0.isLetter || $0.isNumber }) {
-        return String(s.dropFirst(11))
+        return String(s.prefix(10))
     }
-    return s
+    return nil
+}
+
+func stripTeamID(_ s: String) -> String {
+    teamIDPrefix(s) != nil ? String(s.dropFirst(11)) : s
+}
+
+/// 读一个 App 签名里的开发商 Team ID，就是 `codesign -dv` 打出的 `UBF8T346G9` 那十位。
+/// 没签名、adhoc 签名、系统自带的那批都返回 nil。只读磁盘上那份签名，不验签、不联网；
+/// 一百来个 App 两百毫秒上下（2026-12-07 本机实测 107 个共 207 ms，最慢的一个 9 ms）。
+///
+/// `kSecCSSigningInformation` 不能省：Team ID 算签名信息，默认标志只给包名、摘要算法那几项
+/// （同日实测漏了它，一百多个 App 一个都读不出来，接口还不报错）。
+func codeTeamID(of app: URL) -> String? {
+    var code: SecStaticCode?
+    guard SecStaticCodeCreateWithPath(app as CFURL, SecCSFlags(), &code) == errSecSuccess,
+          let code else { return nil }
+    var info: CFDictionary?
+    guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+          let info else { return nil }
+    guard let team = (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
+          !team.isEmpty else { return nil }
+    return team
 }
 
 /// 拆出长度 ≥4 的词。`com.tencent.xinWeChat` → `com / tencent / xinwechat`。
@@ -119,7 +147,11 @@ public func isInUninstallScope(_ path: URL, sandboxed: Bool = HomeAccess.runsSan
     return path.standardizedFileURL.path.hasPrefix(homePath() + "/")
 }
 
-public func inventoryApps(at roots: [String], progress: ScanProgress? = nil) async -> AppInventory {
+/// `teamID` 是「读签名里的 Team ID」那一步，不给就读磁盘上的真签名。自检的假 App 没有签名，
+/// 读不出真的，传一个按名字给的桩。
+public func inventoryApps(at roots: [String], progress: ScanProgress? = nil,
+                          teamID: ((URL) -> String?)? = nil) async -> AppInventory {
+    let teamOf = teamID ?? codeTeamID
     // 演示模式下 `applicationsDir()` 本身就是假家目录里的 Applications，别走两遍。
     var seenRoots = Set<String>()
     let dirs = roots.filter { seenRoots.insert(URL(fileURLWithPath: $0).standardizedFileURL.path).inserted }
@@ -129,7 +161,7 @@ public func inventoryApps(at roots: [String], progress: ScanProgress? = nil) asy
     var apps: [InstalledApp] = []
     /// 真实路径 → `apps` 里的位置。同一份 App 被链进两个 App 目录时只留一条。
     var slot: [String: Int] = [:]
-    var tokens = Set<String>(), bundleIDs = Set<String>()
+    var tokens = Set<String>(), bundleIDs = Set<String>(), teamIDs = Set<String>()
     for (k, root) in dirs.enumerated() {
         let si = k < stations.count ? stations[k] : -1
         if si >= 0 { progress?.enter(si) }
@@ -151,6 +183,9 @@ public func inventoryApps(at roots: [String], progress: ScanProgress? = nil) asy
                 bid = appDataKey(raw)
                 tokens.insert(raw.lowercased())
             }
+            // 签名里的 Team ID 只给残留页认「同一家开发商」。符号链接那一份也照读：
+            // 它算「装着」的凭据，那一家有 App 在，组容器就不该被报成没主。
+            if let team = teamOf(url) { teamIDs.insert(team) }
             // 名字与包名都进弱匹配的词表：残留页靠它们认「这堆数据像不像某个已装 App 的」。
             let stem = name.lowercased()
             tokens.insert(stem.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "-", with: ""))
@@ -187,7 +222,7 @@ public func inventoryApps(at roots: [String], progress: ScanProgress? = nil) asy
         if Task.isCancelled { break }
     }
     apps.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    return AppInventory(apps: apps, tokens: tokens, bundleIDs: bundleIDs)
+    return AppInventory(apps: apps, tokens: tokens, bundleIDs: bundleIDs, teamIDs: teamIDs)
 }
 
 // ── App 的数据可能待在哪 ──────────────────────────────────────────────────

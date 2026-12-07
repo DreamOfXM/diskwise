@@ -466,7 +466,7 @@ Task＋semaphore 模式会死锁，async 正文只能包在 `Task.detached` 里�
 | node_modules | 用户区两段式 | 按项目聚合；刻意只走用户区那一档范围（见 4.8）；大盘很慢，无流式快照（见 §7） |
 | Docker 占用 | 一行一个运行时（磁盘实占）+ 只读 CLI 明细 | 无删除键；装了哪家出哪行，一家都没有才空态。OrbStack 的 `docker` 命令与 Docker Desktop 同源，所以段上的指路主语跟着软链真身走，不写死成 Docker Desktop |
 | 应用缓存 / 开发缓存 | 同一本 `safety_db.json` + glob，按 `grp` 切两页（general+cn_app / dev）| 每项四元组解释（这是什么 / 删了会怎样 / 怎么恢复 / 代价分档）。分档不是两级而是三级——安全 / 能重下 / 会丢数据，判据是条目里的 `cost`（见 4.10）；页头那笔账按这三档分开记；**条目重叠不可加总**，UI 已不加总；行首统一走一条四档图标链：①归属 App 真图标 → ②官方品牌标（`icon` 字段，`Resources/BrandIcons`）→ ③类别符号（只给没有路径的行）→ ④一张通用兜底。「Xcode 模拟器设备」那一行摊开逐台列占用与上次启动 |
-| 卸载残留 | Info.plist 基准 + denylist | 以已装 App 为基准找孤儿，宁可漏报 |
+| 卸载残留 | Info.plist 基准 + 签名里的 Team ID + denylist | 以已装 App 为基准找孤儿，宁可漏报；名字带开发商 Team ID 前缀的目录（`UBF8T346G9.Office` 这种全家桶共用的组容器）只要同一家还有 App 装着就不算孤儿，这一道只在残留页用 |
 | 废纸篓 | `trashInfo` / undo / empty | 撤销栈在 `AppStore`；读不到体积时不判空（见 4.7） |
 | 外观皮肤 | `ThemeManager` | 六套皮肤全部可选：每张卡带实时缩略微组件；进阶组靠结构差异不靠配色；明暗三选；界面语言当次生效（见 4.4） |
 | 问题反馈 | 无（纯静态） | 邮箱 / QQ 群 / GitHub 三条渠道，地址只在 `Product.swift` 的 `Contact` 定义一处；二维码走 `Contents/Resources` + 源码树兜底，同 `safety_db.json` 套路 |

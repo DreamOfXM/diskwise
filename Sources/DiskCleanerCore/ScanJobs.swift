@@ -314,9 +314,12 @@ private let orphanGuess: [(kw: String, label: String)] = [
     ("dingtalk", "钉钉"), ("qq", "QQ"), ("tencent", "腾讯系应用"),
 ]
 
-public func scanOrphans(progress: ScanProgress? = nil) async -> (items: [OrphanItem], appCount: Int) {
+/// `inventory` 由调用方持有（可选）：不给就自己盘一次。自检靠它递一份「Team ID 已知」的
+/// 盘点——假 App 没有签名，从真签名里读不出来。
+public func scanOrphans(progress: ScanProgress? = nil, inventory: AppInventory? = nil) async -> (items: [OrphanItem], appCount: Int) {
     // 1. 盘点已装 App。跟卸载页走同一份（`inventoryApps`），两边对「装着什么」不许有两个答案。
-    let inv = await inventoryApps(progress: progress)
+    let inv: AppInventory
+    if let inventory { inv = inventory } else { inv = await inventoryApps(progress: progress) }
     let home = homePath()
     // 清单三段：① 盘点已装 App（按 App 目录）② 找孤儿（按 `~/Library` 下那几处）
     // ③ 量体积（按每一处疑似残留）。三段都预列，因为三段各自的长短用户都该看得出来——
@@ -326,6 +329,13 @@ public func scanOrphans(progress: ScanProgress? = nil) async -> (items: [OrphanI
         if !inv.strongMatches(stem).isEmpty { return true }
         let cl = stripTeamID(stem).lowercased().trimmingCharacters(in: .whitespaces)
         if orphanDenylist.contains(cl) { return true }
+        // 同一家开发商的 App 还装着：名字的前十位是开发商的 Team ID，而套件共用的组容器
+        // 常常不以任何一个 App 命名——`UBF8T346G9.Office` 属于 Word / Excel / PowerPoint，
+        // 名字里却没有它们任何一个的包名或名字，上面强匹配和下面按词那道都对不上它，
+        // Office 明明装着也会被报成「已卸载应用 Office 的残留」（GitHub #14）。
+        // 这一道只在残留页用，卸载页一条都不许：它的代价是漏报——这家另一个 App 卸干净后
+        // 留下的组容器也会被藏起来，直到这家一个 App 都不剩。残留页本来就宁可漏报。
+        if let team = teamIDPrefix(stem), inv.teamIDs.contains(team) { return true }
         // 弱匹配只在残留页用：token 的包含关系是猜的，猜错只是少显示一行；
         // 卸载页要靠它删掉别人的数据，那边一条都不许用（见 Uninstall.swift）。
         if inv.tokens.contains(where: { $0.count >= 5 && (cl.contains($0) || $0.contains(cl)) }) { return true }

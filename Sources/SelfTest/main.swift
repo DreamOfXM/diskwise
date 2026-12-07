@@ -1383,6 +1383,36 @@ do {
     check(orphans.contains { $0.name == "com.orphan.gone" }, "残留页仍然列出真孤儿")
     check(!orphans.contains { $0.name == "com.demo.notes" }, "已装 App 的数据不叫残留")
     check(!orphans.contains { $0.name == "toolcache" }, "Caches 里不带点的工具目录不当成 App 数据")
+
+    // 套件共用的组容器不以任何一个 App 命名（GitHub #14）：`UBF8T346G9.Office` 属于 Word / Excel，
+    // 名字里却没有它们任何一个的包名或名字，按名字比对永远对不上，Office 装着也会被报成残留。
+    // 组容器名的前十位是开发商的 Team ID，从签名里读出来才认得出一家人。假 App 没有签名，
+    // Team ID 那一步换成按名字给的桩；最后一条走默认那条路，读的是真签名。
+    uapp("Applications/Microsoft Word.app", "com.microsoft.Word")
+    uapp("Applications/Microsoft Excel.app", "com.microsoft.Excel")
+    ufile("Library/Group Containers/UBF8T346G9.Office/OfficeFileCache/x.bin")
+    ufile("Library/Group Containers/ZZZZZZZZZZ.OtherSuite/x.bin")
+    let officeTeam: (URL) -> String? = { $0.lastPathComponent.hasPrefix("Microsoft ") ? "UBF8T346G9" : nil }
+    let inv3 = await inventoryApps(at: [uroot + "/Applications"], teamID: officeTeam)
+    check(inv3.teamIDs == ["UBF8T346G9"], "签名里的 Team ID 进了盘点（得 \(inv3.teamIDs.sorted())）")
+    check(inv3.strongMatches("UBF8T346G9.Office").isEmpty, "按名字那几条强判据确实对不上它")
+    let (kept, _) = await scanOrphans(inventory: inv3)
+    check(!kept.contains { $0.name == "UBF8T346G9.Office" }, "Office 装着，全家桶共用的组容器不叫残留")
+    check(kept.contains { $0.name == "ZZZZZZZZZZ.OtherSuite" }, "别的开发商的组容器照旧算残留")
+    // 这一家一个 App 都不剩（Applications2 里没有微软的）：它的组容器回到残留里，不会被永久藏掉
+    let noneLeft = await inventoryApps(at: [uroot + "/Applications2"], teamID: officeTeam)
+    let (back, _) = await scanOrphans(inventory: noneLeft)
+    check(back.contains { $0.name == "UBF8T346G9.Office" }, "这一家的 App 一个都不剩时，它的组容器照旧算残留")
+    // 卸载页不跟着放宽：全家桶共用的组容器不是 Word 一个人的，不能跟着卸 Word 一起搬走
+    if let word = inv3.apps.first(where: { $0.name == "Microsoft Word" }) {
+        let plan = await scanUninstall(word, inventory: inv3)
+        check(!plan.items.contains { $0.name == "UBF8T346G9.Office" }, "卸载页不认 Team ID：共用的组容器不进 Word 的卸载清单")
+    } else {
+        check(false, "盘点里找不到 Microsoft Word")
+    }
+    // 默认那条路读真签名：假 App 没签名，读不出 Team ID，这时不许按名字硬认
+    let (raw, _) = await scanOrphans()
+    check(raw.contains { $0.name == "UBF8T346G9.Office" }, "读不出 Team ID 时不硬认，照旧列出")
     unsetenv("DISKWISE_HOME_SHIM")
     try? fm.removeItem(atPath: uroot)
 }
