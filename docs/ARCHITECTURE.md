@@ -5,7 +5,7 @@
 > **English.** A native SwiftUI disk cleaner for macOS: no Python, no local server, no ports.
 > Everything you delete goes to the Trash and can be undone. This document describes the module
 > layout, the three hard constraints (one delete path, protected paths, Finder-only empty),
-> the theming engine, the bilingual pipeline, and the build/release commands.
+> the theming engine, the localization pipeline, and the build/release commands.
 
 ---
 
@@ -13,49 +13,85 @@
 
 ```
 diskwise/
-├── Package.swift                  # SPM，tools 5.9，macOS 13+，三个 target
+├── Package.swift                  # SPM，tools 5.9，macOS 13+，五个 target（Core / App / CLI / SelfTest / ScanBench）
 ├── Sources/
 │   ├── DiskCleaner/               # App 层（UI + 打包资源）
-│   │   ├── DiskCleanerApp.swift   # 入口、侧边栏、AppStore（跨页跳转 + 返回历史 + 撤销栈）
+│   │   ├── DiskCleanerApp.swift   # 入口、侧边栏、ScanStore（13 个模型）、AppStore（跳转 + 返回历史 + 撤销栈）
 │   │   ├── Product.swift          # 品牌常量 + 反馈入口 Contact + 编译期开关 Channel（isAppStore / showsPricing）
-│   │   ├── L10n.swift             # L() / LF() / cnt()：中文原文即 key
+│   │   ├── L10n.swift             # L() / LF() / cnt()：中文原文即 key，10 种界面语言
 │   │   ├── HomeGrant.swift        # 商店版首启授权：NSOpenPanel + 授权页（Core 不含 AppKit，所以在这层）
-│   │   ├── SnapshotMode.swift     # 截图模式：逐页把窗口拍成 PNG（README 用图靠它）
-│   │   ├── Theme/                 # ★皮肤引擎 v2，四个文件分工：
+│   │   ├── Prefs.swift            # 用户偏好与一次性状态（菜单栏、开机启动、总览读法、声音、首屏、清理说明）
+│   │   ├── MenuBar.swift          # 菜单栏常驻卷余量读数
+│   │   ├── Sound.swift            # 启动离线合成 PCM 的交互音效引擎
+│   │   ├── EscapeTap.swift        # Esc 撤下膛监听
+│   │   ├── SnapshotMode.swift     # 截图与连拍模式（DISKWISE_* 环境变量驱动，README 用图靠它）
+│   │   ├── PerfProbe.swift        # 性能探针（DISKWISE_PERF 启用）
+│   │   ├── Theme/                 # ★皮肤与环形绘制引擎：
 │   │   │   ├── Theme.swift        #   纯数据类型：Theme / ThemePalette / 结构化 token / Environment key
-│   │   │   ├── Skins.swift        #   6 套皮肤数据（基础 3 + 进阶 3），加皮肤只加这里
+│   │   │   ├── SkinCatalog.swift  #   加载 Resources/skins.json（6 套皮肤），加皮肤只改 JSON
 │   │   │   ├── ThemeManager.swift #   单例：持久化 + 试穿 + canUse/unlock
+│   │   │   ├── BrandIcons.swift   #   命令行工具官方品牌标映射与 BrandTile
+│   │   │   ├── RingStyle.swift    #   环形材质配方（standard / crystal）
+│   │   │   ├── RingLayers.swift   #   环形绘制层与 Core Animation 永续动画
+│   │   │   ├── RingEdgeLights.swift # 环上扫描线框与能量流亮丝
 │   │   │   └── Components.swift   #   自绘组件库：卡片/按钮/徽章/环形仪表/背景/图标块
-│   │   ├── Views/                 # 12 个页面 + SharedViews.swift（themedRow/ItemRow/CleanBar 等共用件）
+│   │   ├── Views/                 # 20 个页面与交互文件（含 SharedViews / TrashFlight / ReclaimFX / PreviewHold 等）
 │   │   └── Resources/
-│   │       ├── safety_db.json     # 缓存知识库（路径写成 ~ 可移植格式）
-│   │       └── en.lproj/Localizable.strings   # 唯一需要维护的译文
+│   │       ├── safety_db.json     # 缓存知识库（80 条，路径写成 ~ 可移植格式）
+│   │       ├── skins.json         # 6 套皮肤数据定义
+│   │       ├── BrandIcons/        # 品牌标 1x / @2x PNG
+│   │       ├── zh-Hans.lproj/InfoPlist.strings  # 简体无 Localizable.strings，中文原文即 key
+│   │       └── {en,zh-Hant,ja,ko,de,es,fr,ru,pt-BR}.lproj/Localizable.strings  # 9 张译文表
 │   ├── DiskCleanerCore/           # 无 UI 纯逻辑（跨 target 符号必须 public）
 │   │   ├── HomeAccess.swift       # ★家目录唯一入口：真实家目录、是否沙盒、授权书签（见 4.7）
-│   │   ├── Models.swift           # 知识库解析、路径展开、保护规则、home/applications 锚点、human()
-│   │   ├── Scanner.swift          # 占盘统计、下一级拆分（dirLevel）、通配展开、移废纸篓 + 撤销、访达清空
-│   │   ├── Verdict.swift          # ★知识库判词：从已量出的目录反查「这是什么、能不能放心删」（见 4.10）
+│   │   ├── Models.swift           # 知识库解析、路径展开、保护/可删规则、十进制容量与分摊、去嵌套合计
+│   │   ├── Scanner.swift          # 占盘统计（st_blocks×512）、dirLevel、通配展开、卷账、trashItem/untrash、访达清空
+│   │   ├── Verdict.swift          # ★知识库判词：从目录反查「这是什么、删了要付什么代价」（见 4.10）
 │   │   ├── NavStack.swift         # ★导航历史：返回靠的那本账，去重与截断规则（见 4.6）
 │   │   ├── ScanScope.swift        # ★扫描范围：用户区 / 整盘的根清单、系统白名单、卷号（见 4.8）
-│   │   └── ScanJobs.swift         # 遍历、重复检测、卸载残留、node_modules、容器运行时、模拟器
-│   └── SelfTest/main.swift        # 自检程序（没有 XCTest 环境时的替代，见 §3）
+│   │   ├── ScanProgress.swift     # 扫描期实时读数与预列站点表
+│   │   ├── RingGeometry.swift     # 环形分段弧与命中判定（GaugeLayout / RadialGaugeLayout）
+│   │   ├── CostLedger.swift       # 总览「按代价」四类账本（free / redo / irreversible / off）
+│   │   ├── ScanJobs.swift         # 遍历、重复检测、卸载残留、分块流式 node_modules、容器运行时、模拟器
+│   │   ├── Uninstall.swift        # 已装 App 盘点、签名 Team ID 与强匹配数据认领（卸载页 / 残留页共用盘点）
+│   │   ├── Advice.swift           # 「该清了」只读建议层（四档判词 + 时间出处 + 阻塞原因）
+│   │   ├── RegenAssets.swift      # 项目内可再生资产只读盘点（模型权重、依赖、构建产物等）
+│   │   ├── SignatureScan.swift    # 引擎自管缓存签名发现（HF 模型仓、散装权重、更新器缓存）
+│   │   ├── AgentAPI.swift         # ★Agent 通道核心：判定管线、plan/execute/undo/history 与 operations.jsonl（见 4.11）
+│   │   ├── AgentClientRecipes.swift # 8 家 MCP 客户端配置片段生成与名称识别
+│   │   ├── AgentLedger.swift      # AI Agent 页数据层：操作日志统计、撤销清点、包内 CLI 实测
+│   │   ├── Categories.swift       # 诊断转储结构匹配规则与只读观察报告
+│   │   ├── Velocity.swift         # 诊断转储 SQLite 快照与两档流速徽标
+│   │   ├── Probe.swift            # 崩溃转储 64 KB 文件头内容探针（默认关闭）与归属判定
+│   │   └── Retention.swift        # 崩溃转储保留策略与纯计算修剪计划（手动执行）
+│   ├── DiskWiseCLI/               # 随直装包分发的 diskwise CLI 与 stdio MCP 服务（商店版不带）
+│   │   ├── main.swift             # 12 个子命令入口与退出码约定
+│   │   ├── MCPServer.swift        # stdio JSON-RPC 2.0 MCP 服务（13 个工具）
+│   │   ├── Output.swift           # 表格与 JSON 输出（stdout 只放结果、日志走 stderr）
+│   │   └── SizeArg.swift          # 十进制大小参数解析
+│   ├── SelfTest/main.swift        # 全量逻辑自检（没有 XCTest 环境时的替代，见 §3）
+│   └── ScanBench/main.swift       # 开发用 node_modules 扫描基准（不进发布产物）
 ├── build_app/
 │   ├── build.sh                   # 七步：对账 → 图标 → 编译自检 → 组装 .app → 签名 → DMG/.pkg → 公证
 │   │                              #   两个渠道两张证书：CHANNEL=oss 找 Developer ID，appstore 找 Apple Distribution
 │   ├── entitlements.plist         # 直链版：刻意一条都不给
 │   ├── entitlements-appstore.plist # 商店版：沙盒 + 用户选择读写（+ 一条实测不生效的访达自动化）
-│   ├── l10n_tool.swift            # 双语覆盖率对账：缺译文 / 占位符不匹配 / Int 喂给 %@ 都拦下
-│   ├── make_icon.swift            # App 图标参数化生成（CoreGraphics 画一把扫帚）
-│   └── make_demo_home.sh          # 造一棵演示用假家目录，给截图和界面自查用
+│   ├── l10n_tool.swift            # 多语言覆盖率对账：缺译文 / 占位符不匹配 / Int 喂给 %@ 都拦下
+│   ├── make_icon.swift            # App 图标参数化生成（CoreGraphics 画一环开口霓虹管 + 环心桶）
+│   ├── make_demo_home.sh          # 造一棵演示用假家目录，给截图和界面自查用
+│   └── make_safety_doc.py         # 由 safety_db.json 重新生成 docs/safe-to-delete.md
 ├── Casks/
 │   └── diskwise.rb                # Homebrew cask：pin 当前 release 的 dmg 与 sha256，bump 见 docs/homebrew.md
 ├── docs/
 │   ├── ARCHITECTURE.md            # 本文件
+│   ├── AGENTS-CLI.md              # Agent 通道对外契约：安全模型、CLI 命令、8 家客户端配置与 MCP 工具表
 │   ├── DESIGN.md                  # 两条跨皮肤铁律 + 皮肤阵容与配色语义 + 文案语气
 │   ├── PRIVACY.md                 # 零收集声明（中英双语），对外文本以它为唯一口径；商店隐私链接指向此路径，勿改名勿挪走
 │   ├── homebrew.md                # cask 怎么装、怎么 bump、装完怎么自检
-│   └── screenshots/               # README 用图（双语 × 多皮肤，由 SnapshotMode 拍出）
-├── README.md                      # 双语首页
+│   ├── safe-to-delete.md          # 由 safety_db.json 生成的知识库速查表（勿手改）
+│   └── screenshots/               # README 用图（中英 × 多皮肤，由 SnapshotMode 拍出）
+├── website/                       # 官网（React + Vite + TanStack Router，静态预渲染部署到 GitHub Pages）
+├── README.md                      # 英文首页（唯一真源；另有 zh-CN / ja / ko 三份译文）
 ├── CONTRIBUTING.md                # 安全铁律 + 知识库怎么加条目 + 翻译规矩
 └── LICENSE                        # Apache-2.0
 ```
@@ -114,7 +150,7 @@ DISKWISE_HOME_SHIM=/tmp/DiskWiseDemoHome DISKWISE_SHOTS=/tmp/shots \
 - 注入走 Environment：App 根 `.themed(themeManager.effective)`，视图里 `@Environment(\.theme) private var theme`。不要用 `.id("skin-…")` 强制重建子树——那样每换一次肤就把全盘扫描重跑一遍。
 - 视图层只准引用 `theme.*`，禁止手写色值、禁止用系统控件色。
 - `ThemeManager` 单例（刻意不标 `@MainActor`）。持久化三个键：`diskcleaner.theme.id` / `diskcleaner.theme.premium.unlocked` / `diskcleaner.theme.forcedScheme`。
-- 现有 6 套：`dawn` 晨雾（默认）· `graphite` 石墨 · `mint` 薄荷 · `midnight` 极夜黑金 · `aurora` 极光玻璃 · `inkwash` 水墨宣纸。
+- 现有 6 套定义在 `Sources/DiskCleaner/Resources/skins.json`（由 `Theme/SkinCatalog.swift` 解析，数组顺序即展示顺序）：`dawn` 晨雾（默认）· `graphite` 石墨 · `mint` 薄荷 · `midnight` 极夜黑金 · `aurora` 极光玻璃 · `inkwash` 水墨宣纸。加一套只需往 JSON 追加对象，不用写 Swift 代码。
 - 试穿 `startTrying/stopTrying` 只改 `effective`，不写偏好，切走即还原。
 - `Channel.showsPricing`（`Product.swift`）是编译期常量，两个渠道都是 false：六套皮肤一律可用，不渲染分区标题、试穿横幅和 `PaywallSheet`。此时「这套皮肤能不能用」只由 `ThemeManager.canUse` / `unlock` 两处判定，视图不感知开关。`-DAPPSTORE` 与它是两回事，只决定沙盒、签名身份和产物格式（见 4.7）。
 - `palette.chart` 约定：**下标 4 恒为兜底色**，必须是整套里最弱的一支（灰 / 低饱和）——总览环形的
@@ -177,8 +213,8 @@ DISKWISE_HOME_SHIM=/tmp/DiskWiseDemoHome DISKWISE_SHOTS=/tmp/shots \
 ### 4.6 页面状态与跨页跳转
 
 - **扫描结果是 App 级状态，不是视图状态**。侧边栏是 `switch` 切分支，页面视图随导航销毁——所以模型
-  一旦写成 `@StateObject`，每切一次 tab 就把全盘遍历重跑一遍（切来切去卡的就是这个）。八个扫描页的
-  模型现在统归 `ScanStore`（`DiskCleanerApp.swift`，由 `ContentView` 持有）所有，页面只接 `@ObservedObject var model`。
+  一旦写成 `@StateObject`，每切一次 tab 就把全盘遍历重跑一遍（切来切去卡的就是这个）。十三个扫描与状态页的
+  模型（`overview / big / old / dup / nodemodules / docker / advice / caches / devcache / orphans / uninstall / folderDrill / diagnostics`）现在统归 `ScanStore`（`DiskCleanerApp.swift`，由 `ContentView` 持有）所有，页面只接 `@ObservedObject var model`。
 - 因此每页的规矩是：**首次进入自动扫一次**（`if !model.started`），结果留下；之后再进来直接用缓存；
   要新结果由用户点工具条右侧的 `ScanControl`（扫描中是「停止」，扫完是「重新扫描」）。
   **离开页面不再取消任务**——取消了结果就作废，下次进来还是重跑，等于白折腾。
@@ -435,19 +471,18 @@ DISKWISE_HOME_SHIM=/tmp/DiskWiseDemoHome DISKWISE_SHOTS=/tmp/shots \
 ### 4.11 Agent 通道（CLI / MCP）：同一个 Core，多一道闸
 
 `diskwise`（`Sources/DiskWiseCLI`，直装版进 `Contents/MacOS/`，商店版不带）把清理能力开放给
-终端与 MCP 客户端，全部逻辑住在 Core 的 `AgentAPI.swift`：判定管线（展开 → 保护 → 范围 →
-lstat → 判词）所有入口共用，删除最终仍走 `trashItem` 那一个函数。
+终端与 MCP 客户端：CLI 提供 12 个子命令（`overview / report / scan / project-assets / unused / explain / plan / trash / undo / history / grant-access / mcp`），stdio MCP 服务暴露 13 个工具（`disk_overview / open_access_settings / scan_disk / scan_project_assets / scan_unused / explain_path / plan_cleanup / execute_cleanup / undo_cleanup / cleanup_history / diag_coverage / diag_velocity / diag_probe`），对外契约以 `docs/AGENTS-CLI.md` 为准。清理主逻辑住在 Core 的 `AgentAPI.swift`：判定管线（`展开 → 保护 → 范围 → lstat → 软链 → 判词 → 签名兜底`）所有入口共用，删除最终仍走 `trashItem` 那一个函数。知识库未命中时由 `SignatureScan.swift` 按目录布局兜底认出引擎自管缓存（HF 模型仓、散装权重、更新器缓存），判词封顶 `redo` 且 `exact` 恒为 `false`，agent 契约不变。
 
 与 App 的三处差别，改动前必须知道：
 
-- **判得更严**：agent 只能动知识库条目本体（`Verdict.exact`），认识位置里的子路径拒
-  `not_a_known_location`；risky 对人也不放开；`--i-am-human` 只放开 unknown 与非 exact，
+- **判得更严**：agent 只能动知识库条目本体（`Verdict.exact`），认识位置里的子路径与签名兜底项拒
+  `not_a_known_location`；软链一律拒 `symlink`；risky 对人也不放开；`--i-am-human` 只放开 unknown 与非 exact，
   MCP 模式下没有这个口子。
 - **两步确认换形态**：plan 文件（10 分钟有效、200 项 / 200 GB 上限、每项绑定 dev/ino）＋
   execute 逐项重校验——软链替换、原地换内容在执行时都会被拦。状态在
   `~/Library/Application Support/DiskWise/agent/`（基于 `homeDir()`，勿写死路径）。
 - **留痕持久化**：`operations.jsonl` 只追加、永不改写；撤销 = 按日志整单 `untrash`。
-  注意它跟 App 的内存撤销栈是两本账，App 不读这里。
+  它与 App 界面各页的内存撤销栈仍是两本账；直装版的「AI Agent」页（`AgentPageView` + `AgentLedger`）会读 `operations.jsonl` 展示累计与最近记录，并允许按单整批撤销。
 
 两条工程纪律：`VerdictIndex.shared` 在首次访问时按当时的 `homeDir()` 展开 `~`，测试假家目录
 必须自建索引传参进去（SelfTest §15 的写法）；SelfTest 顶层一旦出现 `await`，第 6–8 节的
@@ -455,32 +490,42 @@ Task＋semaphore 模式会死锁，async 正文只能包在 `Task.detached` 里�
 
 ---
 
-## 5. 功能清单（侧边栏 10 页 ＋ 2 页不进侧边栏）
+## 5. 功能清单（侧边栏 7 组 19 页 ＋ 1 页不进侧边栏）
 
-| 页 | 后端 | 说明 |
-|---|---|---|
-| 空间总览 | `volumeUsage` + TaskGroup 并行 | 英雄卡是 `SweepRing` 扫描光带环（一段弧 = 一整块真字节、弧上直接标数、能整个搬走的那段内侧有一道亮沿、光束严格钉在量到的边界上；各段加起来正好等于整块盘，见 4.9）；**整页只有环旁边那本账**：每格行首一颗 `▸`，点下去就地摊开它名下的明细（某个目录的下一级 / 「其他已统计」那几处 / 「没量到」的卷账），摊出来的每一行行首都占一格 26 pt 图形位（`RowIconView`：目录取系统图标，「没量到」那几行取各自的 SF Symbol），摊开时环收成 132 pt 参照盘、只剩「可用」一个数，另外两个数仍写在卡片底下那行；跨页出口走 `jumpTo`（「本次移入废纸篓」→ 废纸篓页）；动得了的弧走两段式确认（见 4.9）；页头只有扫描控件，没有范围开关（范围由 `ScanScope.effective` 一处定，见 4.8），演示树额外挂一条横幅；卡片底下常驻一句覆盖范围说明＋一路减到底的「整块盘 = 可用（空闲＋可清除）+ 已用，已用 = 量到 + 量不到」，再下面是那句右对齐的对账「各段之和 = 整块盘」（原来垫在下面的那条七段彩带已撤，见 4.9；每一格行首改画一道定宽 232 的比例条，条和行首那颗色块同一档）；「没量到」那一格摊开逐块给多大、为什么、动得了动不了，只有探针确认没授权时才在那一格行尾画「去授权」；「访达显示」和「深挖」（跳大文件页带定向范围）只画在摊开的那一行上；摊开出来的明细行（某一格的下一级 / 「其他已统计」那几处）**整行可点**，名字后面常驻一颗 `›`，点进「文件夹详情」逐层往下走——明细行的版式和上面账目行几乎一样，不画那颗箭头，线索就只剩悬停变色，而人不会先把鼠标在每个名字上扫一遍。再进来只刷余量，热点体积用缓存（见 4.6） |
-| 大文件 | `walkFiles(top: 200)` | 按范围根遍历（见 4.8），可跳开发目录，支持总览定向范围；「前 N」只在候选集上重切，不重扫；行尾一颗「查看所在文件夹」跳下钻页 |
-| 很久没动 | `walkFiles(olderThan:)` | 与大文件同一批范围根，天数可调；日期过滤在遍历里做，不收全量数组 |
-| 重复文件 | 大小 → 部分哈希 → 全量哈希 | 每组日期最新一份锁定保留（列在组里第一行、带锁、勾不动）；候选先过 `isDeletable`，系统区的重复不进这一页；再**逐份**过 `managedEnv`：住在 venv / `.venv` / site-packages / pipx venvs / DerivedData 里的那几份不参与比对，摘出来按组列进页顶那句点开的名单（`EnvDupGroup`，只列被摘出的那几份，与主列表相加才是这一组的全部），剩下的自由副本不足两份就不成组 |
-| node_modules | 用户区两段式 | 按项目聚合；刻意只走用户区那一档范围（见 4.8）；大盘很慢，无流式快照（见 §7） |
-| Docker 占用 | 一行一个运行时（磁盘实占）+ 只读 CLI 明细 | 无删除键；装了哪家出哪行，一家都没有才空态。OrbStack 的 `docker` 命令与 Docker Desktop 同源，所以段上的指路主语跟着软链真身走，不写死成 Docker Desktop |
-| 应用缓存 / 开发缓存 | 同一本 `safety_db.json` + glob，按 `grp` 切两页（general+cn_app / dev）| 每项四元组解释（这是什么 / 删了会怎样 / 怎么恢复 / 代价分档）。分档不是两级而是三级——安全 / 能重下 / 会丢数据，判据是条目里的 `cost`（见 4.10）；页头那笔账按这三档分开记；**条目重叠不可加总**，UI 已不加总；行首统一走一条四档图标链：①归属 App 真图标 → ②官方品牌标（`icon` 字段，`Resources/BrandIcons`）→ ③类别符号（只给没有路径的行）→ ④一张通用兜底。「Xcode 模拟器设备」那一行摊开逐台列占用与上次启动 |
-| 卸载残留 | Info.plist 基准 + 签名里的 Team ID + denylist | 以已装 App 为基准找孤儿，宁可漏报；名字带开发商 Team ID 前缀的目录（`UBF8T346G9.Office` 这种全家桶共用的组容器）只要同一家还有 App 装着就不算孤儿，这一道只在残留页用 |
-| 废纸篓 | `trashInfo` / undo / empty | 撤销栈在 `AppStore`；读不到体积时不判空（见 4.7） |
-| 外观皮肤 | `ThemeManager` | 六套皮肤全部可选：每张卡带实时缩略微组件；进阶组靠结构差异不靠配色；明暗三选；界面语言当次生效（见 4.4） |
-| 问题反馈 | 无（纯静态） | 邮箱 / QQ 群 / GitHub 三条渠道，地址只在 `Product.swift` 的 `Contact` 定义一处；二维码走 `Contents/Resources` + 源码树兜底，同 `safety_db.json` 套路 |
-| 文件夹详情 | `dirLevel` | 不进侧边栏：从总览的账目行/明细行、大文件/很久没动的「查看所在文件夹」、以及本页自己的行与面包屑进来。每进一层才量一层（目录并发出 6 路、文件只 `lstat` 一次读 `st_blocks`），**目录与文件混排**按占盘降序；**目录一个都不掐**——量到 0 的目录照样进榜（0 在这类位置上几乎都是「读不动」而不是「不存在」：`~/Library` 一级九十多个目录里有二十多个是系统看着的，按 `size > 0` 剔掉就是把用户最想进去看的那批从界面上抹掉），上限只作用在文件上（200 条），多出来的并进尾巴那句，因此「列出来的几行 ＋ 尾巴」永远等于页头那个「这一层量到」；读不动的分两种说法——整棵读不动（`size == 0`）给破折号而不是 `0 B`，只缺一块的照给数字、行内标「有读不动的地方」，尾巴那句把两类分开数，免得那个合计被读成全量；可删性照抄大文件页（本工具不碰的位置只列不勾，带「本工具不碰」徽章）；面包屑走 `crumbChain`：**该路径自己的每一级**一路都在、每一格都能点，最左那格固定是「空间总览」——盘顶 `/` 不单列（整盘的账是总览那一页在做，它那页一个字节也清不动），家目录那两段并成一格 `~`（也不从扫描根起头——`/Library`、`/Applications` 本身就是扫描根，以根起头那些地方只剩孤零零一格）；页头那颗「上一级」是常驻出口，深到十几层时不用先看清自己在哪儿，顶层目录按它**回空间总览**（与面包屑同一口径，落点见 `drillParent`）。行内那颗「进入」箭头**不跟着可删性变暗**：能不能删和能不能进去看是两件事 |
+`AppPanel` 共 20 项：侧边栏分 7 组（看清空间 4、开发机专项 3、清理 5、诊断与转储 2、观察 1、AI 1、设置 3），另加 1 页不进侧边栏（文件夹详情）。其中「诊断与转储」一组仅在启动定向遍历有命中时出现，「AI」一组仅在直装渠道出现。另有两层窗口内浮层引导（不占 `AppPanel`）：首次运行 `FirstRunView` 与 ⌘?「清理说明」四页 `CleanupGuide`（都用窗口内浮层而非 sheet，确保截图链路可拍）。
+
+| 页 | 侧栏分组 | 后端 | 说明 |
+|---|---|---|---|
+| 空间总览 | 看清空间 | `volumeUsage` + TaskGroup 并行 + `CostLedger` | 英雄卡是 `SweepRing` 扫描光带环（一段弧 = 一整块真字节、弧上直接标数、能整个搬走的那段内侧有一道亮沿、光束严格钉在量到的边界上；各段加起来正好等于整块盘，见 4.9），并支持「按空间 / 按代价」两种读法、按住空格预演、首次清理三步与 Core Animation 回收动效（`ReclaimFX`）；**整页只有环旁边那本账**：每格行首一颗 `▸`，点下去就地摊开它名下的明细（某个目录的下一级 / 「其他已统计」那几处 / 「没量到」的卷账），摊出来的每一行行首都占一格 26 pt 图形位（`RowIconView`：目录取系统图标，「没量到」那几行取各自的 SF Symbol），摊开时环收成 132 pt 参照盘、只剩「可用」一个数，另外两个数仍写在卡片底下那行；跨页出口走 `jumpTo`（「本次移入废纸篓」→ 废纸篓页）；动得了的弧走两段式确认（见 4.9）；页头只有扫描控件，没有范围开关（范围由 `ScanScope.effective` 一处定，见 4.8），演示树额外挂一条横幅；卡片底下常驻一句覆盖范围说明＋一路减到底的「整块盘 = 可用（空闲＋可清除）+ 已用，已用 = 量到 + 量不到」，再下面是那句右对齐的对账「各段之和 = 整块盘」（原来垫在下面的那条七段彩带已撤，见 4.9；每一格行首改画一道定宽 232 的比例条，条和行首那颗色块同一档）；「没量到」那一格摊开逐块给多大、为什么、动得了动不了，只有探针确认没授权时才在那一格行尾画「去授权」；「访达显示」和「深挖」（跳大文件页带定向范围）只画在摊开的那一行上；摊开出来的明细行（某一格的下一级 / 「其他已统计」那几处）**整行可点**，名字后面常驻一颗 `›`，点进「文件夹详情」逐层往下走。再进来只刷余量，热点体积用缓存（见 4.6） |
+| 大文件 | 看清空间 | `walkFiles(top: 200)` | 按范围根遍历（见 4.8），可跳开发目录，支持总览定向范围；「前 N」只在候选集上重切，不重扫；行尾一颗「查看所在文件夹」跳下钻页 |
+| 很久没动 | 看清空间 | `walkFiles(olderThan:)` | 与大文件同一批范围根，天数可调；日期过滤在遍历里做，不收全量数组 |
+| 重复文件 | 看清空间 | 大小 → 部分哈希 → 全量哈希 | 每组日期最新一份锁定保留（列在组里第一行、带锁、勾不动）；候选先过 `isDeletable`，系统区的重复不进这一页；再**逐份**过 `managedEnv`：住在 venv / `.venv` / site-packages / pipx venvs / DerivedData 里的那几份不参与比对，摘出来按组列进页顶那句点开的名单（`EnvDupGroup`，只列被摘出的那几份，与主列表相加才是这一组的全部），剩下的自由副本不足两份就不成组 |
+| node_modules | 开发机专项 | `findNodeModules`（按家目录一级分块流式出账） | 按项目聚合，行首挂对应包管理器品牌标；刻意只走用户区那一档范围（见 4.8）；按家目录一级目录分块扫描、`onBatch` 边量完边上屏（每个项目下全量量完才发，终值不跳），不等待整盘走完 |
+| Docker 占用 | 开发机专项 | 一行一个运行时（磁盘实占）+ 只读 CLI 明细 | 无删除键；装了哪家出哪行，一家都没有才空态。OrbStack 的 `docker` 命令与 Docker Desktop 同源，所以段上的指路主语跟着软链真身走，不写死成 Docker Desktop |
+| 开发缓存 | 开发机专项 | `safety_db.json`（`grp=dev`）+ glob | 与应用缓存共用 `CachesView`，口径见下「应用缓存」 |
+| 该清了 | 清理 | `AdviceScanner`（`Advice.swift`） | 清理组首位：回答「什么已经用不上了」——很久没打开的应用、旧备份与快照、旧会话、同工具多版本、装完没删的安装包、卸载残留。每行归入四档之一（删了不丢东西 / 先看一眼再删 / 动不了 / 先不动），标明时间出处（目录内最新文件 / 容器自身日期 / 系统记录的上次打开时间）与恢复或处置办法；判词全由 Core 给出，全选只碰第一档，「动不了」不可勾 |
+| 应用缓存 | 清理 | `safety_db.json`（`grp=general+cn_app`）+ glob | 与开发缓存共用 `CachesView`。每项四元组解释（这是什么 / 删了会怎样 / 怎么恢复 / 代价分档）。分档不是两级而是三级——安全 / 能重下 / 会丢数据，判据是条目里的 `cost`（见 4.10）；页头那笔账按这三档分开记；**条目重叠不可加总**，合计走 `contentsUnionSize`；行首统一走四档图标链：①归属 App 真图标 → ②官方品牌标（`icon` 字段，`Resources/BrandIcons`）→ ③类别符号（只给没有路径的行）→ ④通用兜底。「Xcode 模拟器设备」那一行摊开逐台列占用与上次启动 |
+| 卸载残留 | 清理 | `scanOrphans` + `inventoryApps` + 签名 Team ID + denylist | 以已装 App 为基准找孤儿，宁可漏报；名字带开发商 Team ID 前缀的目录（`UBF8T346G9.Office` 这种全家桶共用的组容器）只要同一家还有 App 装着就不算孤儿，这一道只在残留页用 |
+| 卸载 App | 清理 | `inventoryApps` + `scanUninstall`（`Uninstall.swift`） | 左栏列搬得动的已装 App，右栏列该 App 名下数据，连本体一起搬进废纸篓并共用撤销栈；与残留页共用盘点但匹配口径相反——这里只走强匹配不许模糊，两个以上 App 共用的目录只列出来解释、不删；先搬本体后搬数据，本体搬不动就一处数据也不动 |
+| 废纸篓 | 清理 | `trashInfo` / undo / empty | 撤销栈在 `AppStore`；读不到体积时不判空（见 4.7）；沙盒版按钮改为在访达中打开 |
+| 崩溃转储 | 诊断与转储（有命中时出现） | `DiagnosticsHub`（`Categories` / `Velocity` / `Probe` / `Retention`） | 按结构匹配识别崩溃转储（不靠名单），保留 `settings.dat` 与目录骨架；配套本机 SQLite 快照的两档流速徽标（OR 判据、基线粘滞）、默认关闭的 64 KB 文件头内容探针与手动预览确认的保留策略修剪（预览即终稿，执行前复核 dev/ino，不做自动修剪） |
+| 系统诊断报告 | 诊断与转储（有命中时出现） | `DiagnosticsHub`（`Categories`） | 与崩溃转储、观察区共用一次启动期定向遍历，列可清理的系统诊断报告 |
+| 观察 | 观察（常驻） | `DiagnosticsHub`（`Categories`） | 只读观察区（例如仅管理员可读的 `/Library` 等系统路径），只列账说明归属与原因，没有勾选框与清理条 |
+| AI Agent | AI（仅直装渠道） | `AgentLedger` + `AgentClientRecipes` + `AgentAPI` | 透出随包 `diskwise` CLI 与 stdio MCP 服务：按运行时实测包内文件判断带没带 CLI（不靠 `Channel.isAppStore` 猜），给 8 家客户端现拼配置片段，读 `operations.jsonl` 展示移入废纸篓累计、最近 20 笔记录与按单整批撤销 |
+| 外观皮肤 | 设置 | `ThemeManager` + `SkinCatalog` | 六套皮肤全部可选：每张卡带实时缩略微组件；进阶组靠结构差异不靠配色；明暗三选；界面语言当次生效（见 4.4） |
+| 问题反馈 | 设置 | 无（纯静态） | 邮箱 / QQ 群 / GitHub 三条渠道，地址只在 `Product.swift` 的 `Contact` 定义一处；二维码走 `Contents/Resources` + 源码树兜底，同 `safety_db.json` 套路 |
+| 菜单栏与启动 | 设置 | `Prefs` + `MenuBar` + `SMAppService` | ⌘, 落点：菜单栏可用容量开关、开机启动（以 `SMAppService` 登记状态为真相），以及诊断转储的内容探针开关（默认关）与崩溃转储保留个数策略（默认关、手动修剪） |
+| 文件夹详情 | 不进侧边栏 | `dirLevel` | 从总览的账目行/明细行、大文件/很久没动的「查看所在文件夹」、以及本页自己的行与面包屑进来。每进一层才量一层（目录并发出 6 路、文件只 `lstat` 一次读 `st_blocks`），**目录与文件混排**按占盘降序；**目录一个都不掐**——量到 0 的目录照样进榜（0 在这类位置上几乎都是「读不动」而不是「不存在」：`~/Library` 一级九十多个目录里有二十多个是系统看着的，按 `size > 0` 剔掉就是把用户最想进去看的那批从界面上抹掉），上限只作用在文件上（200 条），多出来的并进尾巴那句，因此「列出来的几行 ＋ 尾巴」永远等于页头那个「这一层量到」；读不动的分两种说法——整棵读不动（`size == 0`）给破折号而不是 `0 B`，只缺一块的照给数字、行内标「有读不动的地方」，尾巴那句把两类分开数，免得那个合计被读成全量；可删性照抄大文件页（本工具不碰的位置只列不勾，带「本工具不碰」徽章）；面包屑走 `crumbChain`：**该路径自己的每一级**一路都在、每一格都能点，最左那格固定是「空间总览」——盘顶 `/` 不单列（整盘的账是总览那一页在做，它那页一个字节也清不动），家目录那两段并成一格 `~`（也不从扫描根起头——`/Library`、`/Applications` 本身就是扫描根，以根起头那些地方只剩孤零零一格）；页头那颗「上一级」是常驻出口，深到十几层时不用先看清自己在哪儿，顶层目录按它**回空间总览**（与面包屑同一口径，落点见 `drillParent`）。行内那颗「进入」箭头**不跟着可删性变暗**：能不能删和能不能进去看是两件事 |
 
 ---
 
 ## 6. 已知缺口（按建议顺序修）
 
-1. **node_modules 无流式快照**：大盘要等几分钟才出结果。修法：`findNodeModules` 改 `AsyncStream`。
-2. 扫描期内存会冲高后回落到 ~115MB idle（不是泄漏）。列表页的候选集已封顶（`walkFiles(top:)`），
-   剩下的冲高来自并行 `dirSize`/哈希；低端机可做并发限流（`withTaskGroup` 目前全部无上限）。
-3. DMG 卷图标仍是系统默认：`Icon\r` + `SetFile -a C` 的标志位在 `hdiutil create` 后会丢，未解。
-4. **商店包的授权闭环只能真点一次验证**：`NSOpenPanel` 选中目录这个动作本身才是 powerbox 交出访问权
+1. 扫描期内存会冲高后回落到 ~115MB idle（不是泄漏）。列表页的候选集已封顶（`walkFiles(top:)`），
+   `findNodeModules` 也已改为按家目录一级分块流式出账（见 `ScanJobs.swift` 与 `ScanBench`）；
+   剩下的冲高来自并行 `dirSize`/哈希，低端机可做并发限流（`withTaskGroup` 目前多数无上限）。
+2. DMG 卷图标仍是系统默认：`Icon\r` + `SetFile -a C` 的标志位在 `hdiutil create` 后会丢，未解。
+3. **商店包的授权闭环只能真点一次验证**：`NSOpenPanel` 选中目录这个动作本身才是 powerbox 交出访问权
    的时机，无头环境里造不出来说「用户选过了」的东西。已用探针量清的部分见 4.7（容器改写、书签解析、
    失败分支一律回授权页）；剩下「面板 → 存书签 → 重启后 `restore()` 仍能读到」这一条要靠人点。
 
@@ -488,9 +533,9 @@ Task＋semaphore 模式会死锁，async 正文只能包在 `Task.detached` 里�
 
 ## 7. 设计资产
 
-- `docs/DESIGN.md`：皮肤设计规则（阵容、「差异写在骨架上不写在配色上」、图标块 `tileStrategy`、`chart[]` 位语义）+ 两条跨皮肤铁律：**正文禁染色**（只用 `palette.ink` / `inkSecondary`，彩色只给图标块、环形图、按钮、徽章）；**页头 / banner 禁整块高饱和底色**。token 的权威定义始终在代码：`Sources/DiskCleaner/Theme/Skins.swift`。
-- `docs/PRIVACY.md`：对外隐私政策，中英各一段，口径必须和代码一致——不联网、不收集、只写本机偏好、删除只进废纸篓。**这个文件的路径就是商店产品页上「隐私政策」指向的地址**（`https://github.com/DreamOfXM/diskwise/blob/main/docs/PRIVACY.md`），改名、挪目录或删除都会让那条链接失效，动它之前先确认商店侧同步过。
-- **App 图标**：`build_app/make_icon.swift` 用 CoreGraphics 现画一把斜着的扫帚——柄在左上、发亮的刷头在右下，刷梢前面推着几粒被扫出去的灰点。三层：macOS 圆角底板（竖向渐变 + 两团氛围光）→ 浮灰和灰点 → 扫帚本体（渐变柄 + 亮色箍 + 五束在根部相连、往梢部外扩收圆的刷毛）。配色取自皮肤：变体 a 用「极光玻璃」那组深底冷光（默认出厂），变体 b 用「晨雾 + 薄荷」的浅底。走 macOS 图标栅格（图形居中 824×1024、圆角 185.4），≤64px 自动加粗整把扫帚、刷毛收成四束。`AppIcon.icns` 和 `docs/icon.png` 都是生成物，改样式改脚本，别改图。
+- `docs/DESIGN.md`：皮肤设计规则（阵容、「差异写在骨架上不写在配色上」、图标块 `tileStrategy`、`chart[]` 位语义）+ 两条跨皮肤铁律：**正文禁染色**（只用 `palette.ink` / `inkSecondary`，彩色只给图标块、环形图、按钮、徽章）；**页头 / banner 禁整块高饱和底色**。皮肤数据的权威定义始终在 `Sources/DiskCleaner/Resources/skins.json`（解析见 `Sources/DiskCleaner/Theme/SkinCatalog.swift`）。
+- `docs/PRIVACY.md`：对外隐私政策，中英各一段，口径必须和代码一致——不联网、不收集、只写本机偏好与快照库、删除只进废纸篓，不读文档内容的唯一例外是默认关闭的崩溃转储文件头内容探针。**这个文件的路径就是商店产品页上「隐私政策」指向的地址**（`https://github.com/DreamOfXM/diskwise/blob/main/docs/PRIVACY.md`），改名、挪目录或删除都会让那条链接失效，动它之前先确认商店侧同步过。
+- **App 图标**：`build_app/make_icon.swift` 用 CoreGraphics 现画一环开口的霓虹管（右上收成箭头）+ 环心一只桶，4 倍超采样合成辉光后逐级折半输出整套 iconset 尺寸。三层：深底圆角底板（含氛围光与斜穿光带）→ 两层外发光（细青 + 宽紫）→ 图形本体（冷→暖色相渐变管身 + 亮芯 + 外沿冷白描边）。配色独立，刻意不跟皮肤联动。`AppIcon.icns` 和 `docs/icon.png` 都是生成物，改样式改脚本，别改图。
 
 ---
 
