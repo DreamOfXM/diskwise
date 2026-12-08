@@ -35,6 +35,7 @@ let package = Package(
             path: "Sources/DiskWiseCLI"
         ),
         // 扫描基准：只有开发者跑。build.sh 的拷贝清单里没有它，进不了任何发布产物。
+        // 源码必须入库：这个目录曾被 .gitignore 挡掉，结果任何干净检出都编不过。
         .executableTarget(
             name: "ScanBench",
             dependencies: ["DiskCleanerCore"],

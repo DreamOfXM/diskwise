@@ -46,10 +46,12 @@ opencode.json
 opencode.json.backup.*
 AGENTS.md.backup.*
 
-# ── 开发专用旁路工具：不进发布包、不提交、不 push ──────────────────────
-# 下面这些是给「扫描测速」用的独立命令行工具，不是产品功能，build.sh 也不会
-# 把它们拷进任何 .app/.dmg/.pkg。留在这儿只为别误提交。
-Sources/ScanBench/
+# ── 开发专用的旁路工具 ──────────────────────────────────────────────────
+# 扫描基准 ScanBench（Sources/ScanBench/）按「不提交」忽略过，那是错的：
+# Package.swift 把它声明成了 target，目录一缺，任何干净检出（新 clone、CI、
+# 从 tag 开的发版 worktree）连 swift build 都过不了——v2.4 到 v2.4.1 的 tag 都中过
+# （2026-12-08 发版时踩到）。它必须入库；「不进发布包」靠 build.sh 的拷贝清单保证，
+# 不靠忽略。
 
 # 反例，务必别跟着忽略/搬走：SnapshotMode.swift 看着像「拍宣传图的工具」，
 # 其实它是产品的承重结构——19 个界面文件读它的 SnapshotMode.* 静态量
