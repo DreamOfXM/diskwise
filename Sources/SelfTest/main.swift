@@ -761,6 +761,13 @@ Task.detached {
     let nested = await walkFiles(dirs: [dbase, dbase.appendingPathComponent("sub")])
     check(nested.rows.count == 5, "嵌套根不重复计数（实得 \(nested.rows.count) 条）")
     check(Set(nested.rows.map { $0.url.path }).count == nested.rows.count, "嵌套根交出来的路径不重复")
+    // 「停止」要真能停（#15）：带着取消旗去比对，一组都不交。半截的一组里
+    // 「保留最新那份」是在已哈希的几份里挑的，真正最新的那份也许还没轮到。
+    let halted = Task.detached { findDupGroups(r.rows) }
+    halted.cancel()
+    let stopped = await halted.value
+    check(stopped.groups.isEmpty && stopped.excluded.isEmpty,
+          "被取消的比对不交半截结果（实得 \(stopped.groups.count) 组）")
     try? fm.removeItem(at: dbase)
     sem2.signal()
 }

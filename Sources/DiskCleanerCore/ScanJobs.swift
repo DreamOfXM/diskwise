@@ -194,18 +194,25 @@ private func md5Hex(_ data: Data) -> String {
     Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
+/// 这两个哈希函数的读缓冲必须随读随放。`FileHandle.read` 吐出来的 `Data` 是自动释放的，
+/// 而比对跑在一个中途不挂起的同步任务里：没有释放池，读过的每一块都要攒到整轮结束才回收，
+/// 内存占用等于「这一趟读过多少字节」。全量哈希读的是整个文件，同尺寸的大文件一多就是几十 GB
+/// （#15：一台机器上 App 涨到 51 GiB，被系统强退）。
 private func partialHash(_ url: URL) -> String? {
-    guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
-    defer { try? h.close() }
-    guard let head = try? h.read(upToCount: 1 << 20), !head.isEmpty else { return nil }
-    var d = Data(head)
-    if let end = try? h.seekToEnd(), end > (2 << 20) {
-        try? h.seek(toOffset: end - UInt64(1 << 20))
-        if let tail = try? h.read(upToCount: 1 << 20) {
-            d.append(tail)
+    // 头尾各 1 MiB，候选一动成千上万份，同样攒得起来
+    autoreleasepool {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? h.close() }
+        guard let head = try? h.read(upToCount: 1 << 20), !head.isEmpty else { return nil }
+        var d = Data(head)
+        if let end = try? h.seekToEnd(), end > (2 << 20) {
+            try? h.seek(toOffset: end - UInt64(1 << 20))
+            if let tail = try? h.read(upToCount: 1 << 20) {
+                d.append(tail)
+            }
         }
+        return md5Hex(d)
     }
-    return md5Hex(d)
 }
 
 private func fullHash(_ url: URL) -> String? {
@@ -213,8 +220,12 @@ private func fullHash(_ url: URL) -> String? {
     defer { try? h.close() }
     var digest = Insecure.MD5()
     while true {
-        guard let chunk = try? h.read(upToCount: 8 << 20), !chunk.isEmpty else { break }
+        // 一块一层释放池，理由见 partialHash 上面那段
+        let chunk: Data? = autoreleasepool { try? h.read(upToCount: 8 << 20) }
+        guard let chunk, !chunk.isEmpty else { break }
         digest.update(data: chunk)
+        // 取消要在一块之内应验：单个文件几十 GB 时，等到「下一个文件」才停，按下去几十秒都不生效
+        if Task.isCancelled { return nil }
     }
     return digest.finalize().map { String(format: "%02x", $0) }.joined()
 }
@@ -240,6 +251,8 @@ public func findDupGroups(_ rows: [FileRow]) -> DupScanResult {
     var groups: [DupGroup] = []
     var excluded: [EnvDupGroup] = []
     for (sz, urls) in bySize where urls.count > 1 {
+        // 外层这一圈也要看取消旗：只在里层 break 的话，取消之后剩下的每个尺寸还得空转一圈
+        if Task.isCancelled { break }
         var byPart: [String: [URL]] = [:]
         for u in urls {
             if Task.isCancelled { break }
@@ -277,6 +290,10 @@ public func findDupGroups(_ rows: [FileRow]) -> DupScanResult {
             }
         }
     }
+    // 被取消的那一趟不交半截结果。比对到一半停下时，同一组里可能只哈希过其中几份：
+    // 这几份自成一组看着没毛病，可「保留最新那份」是在这几份里挑的，真正最新的那份
+    // 也许还没轮到——残缺的账比没有账更坏。
+    if Task.isCancelled { return DupScanResult(groups: [], excluded: []) }
     return DupScanResult(groups: groups.sorted { $0.waste > $1.waste },
                          excluded: excluded.sorted { $0.bytes > $1.bytes })
 }

@@ -20,6 +20,9 @@ final class DupModel: ObservableObject {
     @Published private(set) var scope: ScanScope = .user
     @Published private(set) var started = false
     private var task: Task<Void, Never>? = nil
+    /// 比对内容那一段的后台任务。它和 `task` 是两个任务：detached 的不跟着外层一起取消，
+    /// 「停止」得单独够到它；重扫也得先等上一趟收工，不然两趟同时读盘，内存和耗时都翻倍（#15）。
+    private var worker: Task<DupScanResult, Never>? = nil
 
     var waste: Int64 { groups.reduce(0) { $0 + $1.waste } }
     var envBytes: Int64 { envGroups.reduce(0) { $0 + $1.bytes } }
@@ -27,6 +30,10 @@ final class DupModel: ObservableObject {
 
     func scan(scope: ScanScope) {
         task?.cancel()
+        worker?.cancel()
+        // 上一趟的比对刚被取消，一块之内就收工；留个句柄，遍历完先等它再开新的
+        let stale = worker
+        worker = nil
         scanning = true
         started = true
         self.scope = scope
@@ -46,8 +53,14 @@ final class DupModel: ObservableObject {
                 .rows.filter(\.deletable)
             if Task.isCancelled { return }
             self.phase = LF("比对内容（%@ 个候选）…", String(files.count))
-            // 哈希是同步重活，扔后台线程做
-            let r = await Task.detached { findDupGroups(files) }.value
+            if let stale { _ = await stale.value }
+            if Task.isCancelled { return }
+            // 哈希是同步重活，扔后台线程做；句柄得留在手上，「停止」才够得着它
+            let w = Task.detached { findDupGroups(files) }
+            self.worker = w
+            let r = await w.value
+            // 只收自己的句柄（Task 按身份比等）：这时 worker 可能已经是下一趟的了
+            if self.worker == w { self.worker = nil }
             if !Task.isCancelled {
                 self.groups = r.groups
                 self.envGroups = r.excluded
@@ -57,7 +70,11 @@ final class DupModel: ObservableObject {
         }
     }
 
-    func stop() { task?.cancel(); scanning = false }
+    func stop() {
+        task?.cancel()
+        worker?.cancel()
+        scanning = false
+    }
 
     /// 「全选」只管多余的那几份，每组保留的那一份算在「不在全选范围内」里：
     /// 它列在同一个组里却永远勾不动，不报这个数用户只会以为漏勾了一份。
