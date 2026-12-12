@@ -1,3 +1,4 @@
+import Darwin
 import DiskCleanerCore
 import Foundation
 
@@ -821,6 +822,103 @@ check(envOf("/Users/x/.local/pipx/venvs/playwright/lib/python3.14/site-packages/
 check(envOf("/Users/x/Library/Developer/Xcode/DerivedData/App-abc/Build/b") == "/Users/x/Library/Developer/Xcode/DerivedData/App-abc", "DerivedData 归到具体那一个 App")
 check(envOf("/Users/x/node_modules") == nil, "环境名字本身不能算一份副本")
 check(envOf("/relative/venv/lib/python3.12/site-packages/b") == "/relative/venv", "相对路径也照规则走")
+
+// 7d. 全量哈希读到一半出错或取消，已经读到的前缀不能当成整份文件的指纹。
+do {
+    struct TestReadError: Error {}
+    var reads = 0
+    let result = duplicateDigest {
+        reads += 1
+        if reads == 1 { return Data([1, 2, 3]) }
+        throw TestReadError()
+    }
+    check(reads == 2 && result == nil, "第二块读取失败后丢弃前缀哈希（实读 \(reads) 次）")
+}
+await Task.detached {
+    var reads = 0
+    let result = duplicateDigest {
+        reads += 1
+        guard reads == 1 else { return nil }
+        withUnsafeCurrentTask { $0?.cancel() }
+        return Data([1, 2, 3])
+    }
+    check(reads == 1 && result == nil, "读到第一块后取消，不再读取也不交出哈希（实读 \(reads) 次）")
+}.value
+
+// 7e. 几个 20 MiB 的候选首尾相同：中间不同的要剔除，读过的块也要及时释放。
+await Task.detached {
+    let fm = FileManager.default
+    let base = fm.temporaryDirectory.appendingPathComponent("dupmemory-\(UUID().uuidString)")
+    do {
+        try fm.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+        let matches = (0..<6).map { base.appendingPathComponent("match-\($0).bin") }
+        let different = base.appendingPathComponent("different-middle.bin")
+        let block = Data(repeating: 0x5a, count: 1 << 20)
+        var differentBlock = block
+        differentBlock[0] = 0xa5
+        for url in [matches[0], different] {
+            try Data().write(to: url)
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            for index in 0..<20 {
+                try handle.write(contentsOf: url == different && index == 10 ? differentBlock : block)
+            }
+        }
+        // 用硬链接让扫描读取六份候选，临时目录只需存两份文件的数据。
+        for url in matches.dropFirst() { try fm.linkItem(at: matches[0], to: url) }
+        let rows = (await walkFiles(dirs: [base])).rows
+
+        func physicalFootprint() -> UInt64? {
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / MemoryLayout<integer_t>.size)
+            let status = withUnsafeMutablePointer(to: &info) { pointer in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                }
+            }
+            return status == KERN_SUCCESS ? info.phys_footprint : nil
+        }
+
+        // 只在文件之间排空池也会通过下面的整组检查。反复读同一块模拟一份
+        // 128 MiB 的文件，在摘要还没完成时取样，确保单个大文件也不会越读越涨。
+        let reader = try FileHandle(forReadingFrom: matches[0])
+        defer { try? reader.close() }
+        autoreleasepool {
+            let start = physicalFootprint()
+            var peak: UInt64 = 0
+            var chunks = 0
+            let hash = duplicateDigest {
+                guard let current = physicalFootprint() else { throw CocoaError(.fileReadUnknown) }
+                peak = max(peak, current)
+                guard chunks < 16 else { return nil }
+                try reader.seek(toOffset: 0)
+                chunks += 1
+                return try reader.read(upToCount: 8 << 20)
+            }
+            check(hash != nil && chunks == 16 && start != nil && peak < (start ?? 0) + (64 << 20),
+                  "逐块读取 128 MiB 时物理内存增量低于 64 MiB")
+        }
+
+        // 池排空前取样，才能看到一直攒到扫描结束的自动释放对象。
+        autoreleasepool {
+            let before = physicalFootprint()
+            let result = findDupGroups(rows)
+            let after = physicalFootprint()
+            let names = result.groups.first?.files.map(\.lastPathComponent).sorted()
+            check(result.groups.count == 1 && names == matches.map(\.lastPathComponent),
+                  "完整哈希只把六份完全相同的文件分到一组，剔除仅中间不同的文件")
+            guard let before, let after else {
+                check(false, "读取重复扫描前后的进程物理内存失败")
+                return
+            }
+            let growth = after > before ? after - before : 0
+            check(growth < 64 << 20, "扫描 140 MiB 候选后物理内存增量低于 64 MiB（实增 \(growth) 字节）")
+        }
+    } catch {
+        check(false, "准备重复扫描内存测试的文件失败（\(error)）")
+    }
+}.value
 
 // 8. 总览行内摊开下一级：走的是 `dirLevel` 的「只要目录」那一档（`includeFiles: false`），
 //    与文件夹详情页同一份实现。两页必须列同一批目录——只要差一处，同一台机器上点开
@@ -2297,9 +2395,9 @@ do {
     check(report.items.allSatisfy { $0.blockedReason == "none" },
           "建议：/tmp 里可写的夹具不该被判 blocked")
     let sums = report.totals
-    check((sums["safe_now_bytes"] ?? 0) + (sums["review_bytes"] ?? 0)
-          + (sums["keep_bytes"] ?? 0) + (sums["blocked_bytes"] ?? 0)
-          == (sums["total_bytes"] ?? -1),
+    let buckets = ["safe_now_bytes", "review_bytes", "keep_bytes", "blocked_bytes"]
+    let bucketTotal = buckets.reduce(Int64(0)) { $0 + (sums[$1] ?? 0) }
+    check(bucketTotal == (sums["total_bytes"] ?? -1),
           "建议：四个分档加起来正好等于总量，没有漏账")
     try? fm.removeItem(at: root)
 }

@@ -195,28 +195,44 @@ private func md5Hex(_ data: Data) -> String {
 }
 
 private func partialHash(_ url: URL) -> String? {
-    guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+    guard !Task.isCancelled, let h = try? FileHandle(forReadingFrom: url) else { return nil }
     defer { try? h.close() }
-    guard let head = try? h.read(upToCount: 1 << 20), !head.isEmpty else { return nil }
-    var d = Data(head)
-    if let end = try? h.seekToEnd(), end > (2 << 20) {
-        try? h.seek(toOffset: end - UInt64(1 << 20))
-        if let tail = try? h.read(upToCount: 1 << 20) {
-            d.append(tail)
-        }
+    guard var sample = try? h.read(upToCount: 1 << 20), !sample.isEmpty,
+          !Task.isCancelled, let end = try? h.seekToEnd() else { return nil }
+    if end > (2 << 20) {
+        guard (try? h.seek(toOffset: end - UInt64(1 << 20))) != nil, !Task.isCancelled,
+              let tail = try? h.read(upToCount: 1 << 20), tail.count == 1 << 20 else { return nil }
+        sample.append(tail)
     }
-    return md5Hex(d)
+    return Task.isCancelled ? nil : md5Hex(sample)
 }
 
 private func fullHash(_ url: URL) -> String? {
-    guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+    guard !Task.isCancelled, let h = try? FileHandle(forReadingFrom: url) else { return nil }
     defer { try? h.close() }
+    return duplicateDigest { try h.read(upToCount: 8 << 20) }
+}
+
+/// 只有正常读到末尾才能交出摘要。读取失败或中途停止时，不能拿前缀判重。
+package func duplicateDigest(readChunk: () throws -> Data?) -> String? {
     var digest = Insecure.MD5()
-    while true {
-        guard let chunk = try? h.read(upToCount: 8 << 20), !chunk.isEmpty else { break }
-        digest.update(data: chunk)
+    do {
+        while !Task.isCancelled {
+            // FileHandle 的临时缓冲区要逐块释放，不能等整轮比对结束才回收。
+            let atEnd = try autoreleasepool {
+                guard let chunk = try readChunk(), !chunk.isEmpty else { return true }
+                digest.update(data: chunk)
+                return false
+            }
+            if atEnd {
+                guard !Task.isCancelled else { return nil }
+                return digest.finalize().map { String(format: "%02x", $0) }.joined()
+            }
+        }
+    } catch {
+        return nil
     }
-    return digest.finalize().map { String(format: "%02x", $0) }.joined()
+    return nil
 }
 
 /// 留哪一份看这个日期：修改时间，读不到退回创建时间，再读不到算最旧。
@@ -235,23 +251,28 @@ public func shortDate(_ d: Date) -> String {
 }
 
 public func findDupGroups(_ rows: [FileRow]) -> DupScanResult {
+    let cancelled = DupScanResult(groups: [], excluded: [])
     var bySize: [Int64: [URL]] = [:]
-    for r in rows { bySize[r.size, default: []].append(r.url) }
+    for r in rows {
+        if Task.isCancelled { return cancelled }
+        bySize[r.size, default: []].append(r.url)
+    }
     var groups: [DupGroup] = []
     var excluded: [EnvDupGroup] = []
     for (sz, urls) in bySize where urls.count > 1 {
         var byPart: [String: [URL]] = [:]
         for u in urls {
-            if Task.isCancelled { break }
-            if let h = partialHash(u) { byPart[h, default: []].append(u) }
+            if Task.isCancelled { return cancelled }
+            if let h = autoreleasepool(invoking: { partialHash(u) }) { byPart[h, default: []].append(u) }
         }
         for (_, cand) in byPart where cand.count > 1 {
             var byFull: [String: [URL]] = [:]
             for u in cand {
-                if Task.isCancelled { break }
-                if let h = fullHash(u) { byFull[h, default: []].append(u) }
+                if Task.isCancelled { return cancelled }
+                if let h = autoreleasepool(invoking: { fullHash(u) }) { byFull[h, default: []].append(u) }
             }
             for (_, same) in byFull where same.count > 1 {
+                if Task.isCancelled { return cancelled }
                 // 降序：files[0] 是保留的那一份，留最新。备份、导出这类目录按日期递增，
                 // 留最旧等于把最新那份送进废纸篓、留下一堆过期档。
                 // 日期相同（整棵树同一秒拷出来的演示盘、批量复制）必须有第二把尺：
@@ -267,6 +288,7 @@ public func findDupGroups(_ rows: [FileRow]) -> DupScanResult {
                 var free: [URL] = []
                 var owned: [URL] = []
                 for u in ordered {
+                    if Task.isCancelled { return cancelled }
                     if managedEnv(of: u) == nil { free.append(u) } else { owned.append(u) }
                 }
                 if free.count > 1 { groups.append(DupGroup(size: sz, files: free)) }
@@ -277,6 +299,7 @@ public func findDupGroups(_ rows: [FileRow]) -> DupScanResult {
             }
         }
     }
+    if Task.isCancelled { return cancelled }
     return DupScanResult(groups: groups.sorted { $0.waste > $1.waste },
                          excluded: excluded.sorted { $0.bytes > $1.bytes })
 }
