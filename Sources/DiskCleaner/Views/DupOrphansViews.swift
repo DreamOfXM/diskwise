@@ -26,7 +26,11 @@ final class DupModel: ObservableObject {
     var selectedCount: Int { selection.count }
 
     func scan(scope: ScanScope) {
-        task?.cancel()
+        let previous = task
+        previous?.cancel()
+        let progress = ScanProgress()
+        self.progress = progress
+        phase = ""
         scanning = true
         started = true
         self.scope = scope
@@ -36,28 +40,43 @@ final class DupModel: ObservableObject {
         let minB = Int64(minMB) * MB
         let targets = defaultScanDirs(scope: scope)
         task = Task {
+            // 连续重扫也要等前一轮收尾；先等完，再判断这一轮是否已被取消。
+            await previous?.value
+            guard !Task.isCancelled else { return }
             self.phase = L("遍历文件…")
-            self.progress = ScanProgress()
             // 只留下我们删得动的：整盘扫描会走进 /Library、/opt 这些 root 地盘，
             // 那些重复归包管理器管，列出来只会让用户去点一个注定失败的勾选框。
-            let files = await walkFiles(dirs: targets, minSize: minB,
-                                        skipNames: ["node_modules", ".git", "Caches"],
-                                        progress: self.progress)
-                .rows.filter(\.deletable)
-            if Task.isCancelled { return }
-            self.phase = LF("比对内容（%@ 个候选）…", String(files.count))
-            // 哈希是同步重活，扔后台线程做
-            let r = await Task.detached { findDupGroups(files) }.value
-            if !Task.isCancelled {
-                self.groups = r.groups
-                self.envGroups = r.excluded
-                self.scanning = false
-                self.phase = ""
+            let files: [FileRow]
+            do {
+                let walk = await walkFiles(dirs: targets, minSize: minB,
+                                           skipNames: ["node_modules", ".git", "Caches"],
+                                           progress: progress)
+                guard !Task.isCancelled else { return }
+                files = walk.rows.filter(\.deletable)
             }
+            self.phase = LF("比对内容（%@ 个候选）…", String(files.count))
+            // 子任务在主线程外哈希，并跟随本轮一起取消。
+            async let result = Self.hashDuplicates(files)
+            guard let result = await result, !Task.isCancelled else { return }
+            self.groups = result.groups
+            self.envGroups = result.excluded
+            self.scanning = false
+            self.phase = ""
+            self.task = nil
         }
     }
 
-    func stop() { task?.cancel(); scanning = false }
+    private nonisolated static func hashDuplicates(_ files: [FileRow]) async -> DupScanResult? {
+        guard !Task.isCancelled else { return nil }
+        return findDupGroups(files)
+    }
+
+    func stop() {
+        task?.cancel()
+        progress = ScanProgress()
+        phase = ""
+        scanning = false
+    }
 
     /// 「全选」只管多余的那几份，每组保留的那一份算在「不在全选范围内」里：
     /// 它列在同一个组里却永远勾不动，不报这个数用户只会以为漏勾了一份。
