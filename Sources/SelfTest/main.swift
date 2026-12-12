@@ -880,8 +880,13 @@ await Task.detached {
             return status == KERN_SUCCESS ? info.phys_footprint : nil
         }
 
+        // 两条的门槛都定在 160 MiB。代码释放了，系统未必马上把页收走：分配器会把刚释放的大块
+        // 留在缓存里，所以「读完一块放一块」在 Intel 切片上也会显示成 8 MB 一级的台阶，
+        // 实测最多攒到 80 MiB 左右才停，64 MiB 的门槛在那一刀上偶发越线。
+        // 门槛要高过这笔缓存，又要低于不释放时的量：下面那条不逐块释放时实测涨 257 MiB。
+
         // 只在文件之间排空池也会通过下面的整组检查。反复读同一块模拟一份
-        // 128 MiB 的文件，在摘要还没完成时取样，确保单个大文件也不会越读越涨。
+        // 256 MiB 的文件，在摘要还没完成时取样，确保单个大文件也不会越读越涨。
         let reader = try FileHandle(forReadingFrom: matches[0])
         defer { try? reader.close() }
         autoreleasepool {
@@ -891,13 +896,14 @@ await Task.detached {
             let hash = duplicateDigest {
                 guard let current = physicalFootprint() else { throw CocoaError(.fileReadUnknown) }
                 peak = max(peak, current)
-                guard chunks < 16 else { return nil }
+                guard chunks < 32 else { return nil }
                 try reader.seek(toOffset: 0)
                 chunks += 1
                 return try reader.read(upToCount: 8 << 20)
             }
-            check(hash != nil && chunks == 16 && start != nil && peak < (start ?? 0) + (64 << 20),
-                  "逐块读取 128 MiB 时物理内存增量低于 64 MiB")
+            let growth = start.map { peak > $0 ? peak - $0 : 0 } ?? 0
+            check(hash != nil && chunks == 32 && start != nil && growth < (160 << 20),
+                  "逐块读取 256 MiB 时物理内存增量低于 160 MiB（实增 \(growth) 字节）")
         }
 
         // 池排空前取样，才能看到一直攒到扫描结束的自动释放对象。
@@ -913,7 +919,7 @@ await Task.detached {
                 return
             }
             let growth = after > before ? after - before : 0
-            check(growth < 64 << 20, "扫描 140 MiB 候选后物理内存增量低于 64 MiB（实增 \(growth) 字节）")
+            check(growth < 160 << 20, "扫描 140 MiB 候选后物理内存增量低于 160 MiB（实增 \(growth) 字节）")
         }
     } catch {
         check(false, "准备重复扫描内存测试的文件失败（\(error)）")
