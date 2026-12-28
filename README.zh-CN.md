@@ -7,13 +7,13 @@
 Xcode `DerivedData` · `node_modules` · Docker.raw · Homebrew 缓存 · 崩溃转储
 
 **从不真正删除任何东西。** 所有清理只进废纸篓，清空废纸篓之前随时可以撤销。
-8 MB · SwiftUI 原生 · 10 种界面语言 · 无遥测 · Apache-2.0
+8 MB · SwiftUI 原生 · 10 种界面语言 · 无遥测 · MITNC-1.1
 
 ![stars](https://img.shields.io/github/stars/DreamOfXM/diskwise?style=social)
 ![platform](https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white)
 ![swift](https://img.shields.io/badge/Swift-SwiftUI-F05138?logo=swift&logoColor=white)
 ![languages](https://img.shields.io/badge/UI%20languages-10-blue)
-![license](https://img.shields.io/badge/License-Apache%202.0-4c8f52)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 ![size](https://img.shields.io/badge/DMG-~8%20MB-blue)
 ![brew](https://img.shields.io/badge/Homebrew-dreamofxm%2Fdiskwise%2Fdiskwise-f9d986?logo=homebrew&logoColor=000)
 
@@ -392,4 +392,4 @@ DiskWise 不联网、不收集任何数据，每一次扫描都只在你自己�
 
 ## 许可
 
-Apache License 2.0，见 [LICENSE](LICENSE)。
+MIT + No Capture License (MITNC-1.1)，见 [LICENSE](LICENSE)。

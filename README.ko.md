@@ -7,7 +7,7 @@
 ![platform](https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white)
 ![swift](https://img.shields.io/badge/Swift-SwiftUI-F05138?logo=swift&logoColor=white)
 ![languages](https://img.shields.io/badge/UI%20languages-10-blue)
-![license](https://img.shields.io/badge/License-Apache%202.0-4c8f52)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 ![size](https://img.shields.io/badge/DMG-~8%20MB-blue)
 ![brew](https://img.shields.io/badge/Homebrew-dreamofxm%2Fdiskwise%2Fdiskwise-f9d986?logo=homebrew&logoColor=000)
 
@@ -435,4 +435,4 @@ DiskWise는 네트워크에 접속하지 않고 아무것도 수집하지 않습
 
 ## 라이선스
 
-Apache License 2.0 —— [LICENSE](LICENSE) 를 참고하십시오.
+MIT + No Capture License (MITNC-1.1) —— [LICENSE](LICENSE) 를 참고하십시오.

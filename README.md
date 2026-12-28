@@ -7,12 +7,12 @@
 Xcode `DerivedData` · `node_modules` · Docker.raw · Homebrew cache · crash dumps
 
 **Nothing is ever deleted for real.** Every removal goes to the Trash and stays undoable
-until you empty it. 8 MB · native SwiftUI · 10 UI languages · no telemetry · Apache-2.0
+until you empty it. 8 MB · native SwiftUI · 10 UI languages · no telemetry · MITNC-1.1
 
 ![stars](https://img.shields.io/github/stars/DreamOfXM/diskwise?style=social)
 ![platform](https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white)
 ![languages](https://img.shields.io/badge/UI%20languages-10-blue)
-![license](https://img.shields.io/badge/License-Apache%202.0-4c8f52)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 ![brew](https://img.shields.io/badge/Homebrew-dreamofxm%2Fdiskwise%2Fdiskwise-f9d986?logo=homebrew&logoColor=000)
 
 <img src="docs/demo/overview-en.gif" width="860" alt="The Overview page in one loop: a rescan grows the ring segment by segment until it settles, its light sweeping round the band, opening a ledger row unfolds that row's detail in place while the ring steps back to a small reference dial, the first tap on an arc arms it and the second moves it to the Trash, and Undo puts it back">
@@ -449,4 +449,4 @@ Full policy: [docs/PRIVACY.md](docs/PRIVACY.md).
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE).
+MIT + No Capture License (MITNC-1.1) — see [LICENSE](LICENSE).
