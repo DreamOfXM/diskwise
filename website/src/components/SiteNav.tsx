@@ -204,7 +204,8 @@ export function SiteFooter() {
         </div>
       </div>
       <div className="border-t border-border/40 py-5 text-center text-xs text-muted-foreground/70">
-        {t.footer.copyright}
+        {t.footer.copyright} ·{" "}
+        <a className="transition hover:text-sky-400" href="/diskwise/LICENSE">Licensed under MITNC-1.1</a>
       </div>
     </footer>
   );
