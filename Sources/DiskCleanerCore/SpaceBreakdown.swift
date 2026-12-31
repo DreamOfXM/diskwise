@@ -727,6 +727,7 @@ public struct SpaceBreakdownNode: Encodable {
     public let topFileTypes: [BreakdownFileType]
     public let largestFiles: [String]
     public let childrenListedBytes: Int64
+    public let remainingTopItems: [BreakdownChildSummary]
     public let children: [SpaceBreakdownNode]
 
     enum CodingKeys: String, CodingKey {
@@ -741,6 +742,7 @@ public struct SpaceBreakdownNode: Encodable {
         case topFileTypes = "top_file_types"
         case largestFiles = "largest_files"
         case childrenListedBytes = "children_listed_bytes"
+        case remainingTopItems = "remaining_top_items"
     }
 }
 
@@ -790,7 +792,7 @@ public enum SpaceBreakdown {
     /// dirSizeReport: skip .Trash at every level, skip symlinks and other mounted devices,
     /// deduplicate hard links by dev+ino) plus a non-overlapping breakdown tree.
     public static func scanLocation(path: String, maxDepth: Int = 6,
-                                    childMinBytes: Int64 = 600_000_000,
+                                    childMinBytes: Int64 = 400_000_000,
                                     maxChildrenPerNode: Int = 16,
                                     index: VerdictIndex = .shared,
                                     appIndex: InstalledAppIndex = .shared) -> SpaceBreakdownLocationResult {
@@ -806,7 +808,7 @@ public enum SpaceBreakdown {
                 whatSource: "inferred_profile", tier: "unknown",
                 agentMayTrash: false, humanMayTrash: false, refusal: "not_found",
                 ifDeleted: nil, topContents: [], topFileTypes: [], largestFiles: [],
-                childrenListedBytes: 0, children: [])
+                childrenListedBytes: 0, remainingTopItems: [], children: [])
             return SpaceBreakdownLocationResult(scan: DirScan(), node: emptyNode)
         }
         let rootIsDir = (rootST.st_mode & S_IFMT) == S_IFDIR
@@ -964,6 +966,14 @@ public enum SpaceBreakdown {
 
             let topContents = acc.childBytes.sorted { $0.value > $1.value }.prefix(4)
                 .map { BreakdownChildSummary(name: $0.key, bytes: $0.value) }
+            // Direct child names not kept as standalone child nodes (smaller than minB or past maxChildrenPerNode),
+            // so a merged remainder can name its biggest pieces.
+            let chosenNames = Set(chosen.map { URL(fileURLWithPath: $0.path).lastPathComponent })
+            let remainingTopItems: [BreakdownChildSummary] = acc.childBytes
+                .filter { !chosenNames.contains($0.key) }
+                .sorted { $0.value > $1.value }
+                .prefix(5)
+                .map { BreakdownChildSummary(name: $0.key, bytes: $0.value) }
             let mixResult = fileMixSummary(extBytes: acc.extBytes, totalBytes: acc.bytes)
             let childHints: [(name: String, bytes: Int64, isDir: Bool)] = acc.childBytes.sorted { $0.value > $1.value }
                 .prefix(3).map { ($0.key, $0.value, true) }
@@ -1006,7 +1016,7 @@ public enum SpaceBreakdown {
                 ifDeleted: item.ifDeleted ?? semantic.ifDeleted,
                 topContents: topContents, topFileTypes: mixResult.top,
                 largestFiles: acc.bigFiles.map { $0.path },
-                childrenListedBytes: listed, children: builtChildren)
+                childrenListedBytes: listed, remainingTopItems: remainingTopItems, children: builtChildren)
         }
 
         let scan = DirScan(bytes: rootAcc.bytes, logicalBytes: rootAcc.logical, files: rootAcc.files,

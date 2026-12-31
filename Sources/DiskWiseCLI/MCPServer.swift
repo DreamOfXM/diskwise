@@ -304,7 +304,7 @@ enum MCPServer {
                      "force_request_access": forceAccessProp,
                      "include_breakdown": ["type": "boolean", "description": "Default true. Set false for a faster totals-only overview without drilling into big subfolders."] as [String: Any],
                      "breakdown_min_bytes": ["type": "integer", "description": "Minimum physical bytes for a top-level folder to be included in breakdown (default 500000000 = 500 MB)."] as [String: Any],
-                     "drill_min_bytes": ["type": "integer", "description": "Minimum physical bytes for a child branch to be expanded into breakdown children (default 600000000 = 600 MB; smaller ones still appear in parent top_contents)."] as [String: Any],
+                     "drill_min_bytes": ["type": "integer", "description": "Minimum physical bytes for a child branch to be listed as a breakdown child (default 400000000 = 400 MB; anything not listed is shown in an explicit remainder leaf row with its largest item names)."] as [String: Any],
                      "breakdown_depth": ["type": "integer", "description": "Max breakdown tree depth below each top-level location (default 6, max 7; .app bundles are never expanded internally)."] as [String: Any],
                  ], required: []),
             tool("scan_path",
@@ -464,7 +464,7 @@ enum MCPServer {
                                   forceRequestAccess: Bool = false,
                                   includeBreakdown: Bool = true,
                                   breakdownMinBytes: Int64 = 500_000_000,
-                                  drillMinBytes: Int64 = 600_000_000,
+                                  drillMinBytes: Int64 = 400_000_000,
                                   breakdownDepth: Int = 6) async -> WholeDiskOverview {
         let scope = ScanScope.effective
         let home = homePath()
@@ -569,11 +569,25 @@ enum MCPServer {
         // 稀疏文件、快照保留块和文件系统元数据：它们占物理块，但不对应任何可见文件，
         // du / Finder / 本工具都列不出具体文件，只能作为系统结构整体报一个名字。
         var buckets: [WholeDiskBucket] = []
+        // APFS clonefile copies share physical extents but are counted in full per file by st_blocks.
+        // When the gross per-directory sum exceeds what the data volume can physically hold after
+        // fixed system volumes, the excess is double-counted clone sharing — never book it as removable user data.
+        var cloneOvercount: Int64 = 0
+        var userBookBytes = covered
         if let s = split, usedPhysical > 0 {
-            let dataInternal = max(0, s.dataVolume - covered)
+            let fixedSystem = s.sealedSystem + s.virtualMemory + s.bootAndRecovery
+            let maxUserBook = max(0, usedPhysical - fixedSystem)
+            if covered > maxUserBook {
+                cloneOvercount = covered - maxUserBook
+                userBookBytes = maxUserBook
+            }
+            let dataInternal = max(0, s.dataVolume - userBookBytes)
+            let userExplain = cloneOvercount > 0
+                ? "Book estimate of user-data share AFTER capping out clone-shared double counting (gross per-file sum is larger by \(SpaceExplainer.humanShort(cloneOvercount))). Locations[] and breakdown[] sizes are per-file gross sums and include shared clone blocks, so deleting one clone can free much less than its listed size."
+                : "Files under home folders and shared roots, including some system-owned folders such as /Applications and /private. Do NOT delete this whole bucket. Present the non-overlapping breakdown[] big items to the user with their 'what' explanation so they can judge what they no longer need; scan_disk is only the small cache-whitelist subset."
             buckets.append(WholeDiskBucket(
-                name: "User data (scanned)", bytes: covered, kind: "user_data", removable: true,
-                explanation: "Files under home folders and shared roots, including some system-owned folders such as /Applications and /private. Do NOT delete this whole bucket. Present the non-overlapping breakdown[] big items to the user with their 'what' explanation so they can judge what they no longer need; scan_disk is only the small cache-whitelist subset."))
+                name: "User data (scanned)", bytes: userBookBytes, kind: "user_data", removable: true,
+                explanation: userExplain))
             buckets.append(WholeDiskBucket(
                 name: "Data volume internals", bytes: dataInternal, kind: "apfs_internal", removable: false,
                 explanation: "Physical blocks on the data volume that no directory scan could name. Two very different things land here: (a) clones, sparse files, snapshot-held blocks and filesystem metadata, which really are undeletable; and (b) any system cache the scan could not read without root — most often /System/Volumes/Data/.Spotlight-V100, seen at 47 GB on one machine where the normal size is 2-5 GB. If this bucket is unusually large, check the caches with `sudo du -shx /System/Volumes/Data/.Spotlight-V100` BEFORE concluding it is all system structure: that single index was the largest reclaimable item on the whole disk."))
@@ -588,18 +602,21 @@ enum MCPServer {
                 explanation: "Preboot, Recovery and Update volumes that boot and restore macOS. Cannot be deleted."))
             // 余下的：容器里别的角色卷（xarts、iSCPreboot 等）和容器级记账。
             // 用整块盘已用减掉前面所有块，保证与前五块严格闭合。
-            let otherVolumes = max(0, usedPhysical - covered - dataInternal
+            let otherVolumes = max(0, usedPhysical - userBookBytes - dataInternal
                 - s.sealedSystem - s.virtualMemory - s.bootAndRecovery)
             buckets.append(WholeDiskBucket(
                 name: "Other APFS volumes & metadata", bytes: otherVolumes, kind: "apfs_internal", removable: false,
                 explanation: "Remaining APFS volumes (xarts, iSCPreboot, etc.) and container bookkeeping. System-managed, cannot be deleted."))
         } else {
             // 拿不到分卷账：仍不黑洞，整块归到一块有名字的桶里
+            let ub = min(covered, usedPhysical)
+            cloneOvercount = covered - ub
+            userBookBytes = ub
             buckets.append(WholeDiskBucket(
-                name: "User data (scanned)", bytes: covered, kind: "user_data", removable: true,
+                name: "User data (scanned)", bytes: userBookBytes, kind: "user_data", removable: true,
                 explanation: "Files under home folders and shared roots. Present breakdown[] to the user to explain what the big folders are; scan_disk is only the cache-whitelist subset."))
             buckets.append(WholeDiskBucket(
-                name: "Outside scan scope", bytes: max(0, usedPhysical - covered),
+                name: "Outside scan scope", bytes: max(0, usedPhysical - userBookBytes),
                 kind: "system_volume", removable: false,
                 explanation: "System volumes and on-disk structures outside the scan roots; APFS per-volume split unavailable on this machine."))
         }
@@ -628,6 +645,9 @@ enum MCPServer {
         if split == nil {
             notes.append("APFS per-volume split unavailable on this machine; system space is one combined bucket.")
         }
+        if cloneOvercount > 0 {
+            notes.append("APFS CLONE SHARING WARNING: summing st_blocks per file gives \(covered) bytes across top-level folders, which exceeds the physical space available after system volumes by \(cloneOvercount) bytes (gross double-counted clone extents, e.g. code_sign_clone or agent task snapshots). Buckets are capped to stay closed; individual item sizes in locations[]/breakdown[] remain gross file sums and deleting clones may reclaim much less.")
+        }
         let accounted = buckets.reduce(Int64(0)) { $0 + $1.bytes }
         // 这里的键只描述「体积怎么分」。早先叫 unmeasured，读起来像「没量到」，
         // 实际含义是「不在用户数据里的那部分」（系统卷 + VM + 无名块）——实测被
@@ -635,6 +655,9 @@ enum MCPServer {
         // 顶层本来就有 locations[] 和 buckets[] 两个数组，长度自己数得出来。
         let coverage: [String: Int64] = [
             "measured_user_data": covered,
+            "gross_directory_sum": covered,
+            "user_data_book_bytes": userBookBytes,
+            "clone_shared_overcount": cloneOvercount,
             "system_side": max(0, usedPhysical - covered),
             "used_physical": usedPhysical,
             "accounted": accounted,
@@ -894,7 +917,7 @@ enum MCPServer {
 
         case "disk_overview":
             let breakdownMinB = (arguments["breakdown_min_bytes"] as? NSNumber)?.int64Value ?? 500_000_000
-            let drillMinB = (arguments["drill_min_bytes"] as? NSNumber)?.int64Value ?? 600_000_000
+            let drillMinB = (arguments["drill_min_bytes"] as? NSNumber)?.int64Value ?? 400_000_000
             let bdDepth = (arguments["breakdown_depth"] as? NSNumber)?.intValue ?? 6
             let o = await wholeDiskOverview(
                 requestAccess: argBool(arguments, "request_access", default: true),
@@ -911,6 +934,10 @@ enum MCPServer {
                 + "All measured bytes accounted for in \(o.buckets.count) buckets (sum = \(human(accounted)); "
                 + "user-data sizes are lower bounds if access.partial is true).")
             lines.append("")
+            let cloneOver = cov["clone_shared_overcount"] ?? 0
+            if cloneOver > 0 {
+                lines.append("CLONE SHARING NOTICE: per-folder file sizes add up to \(human(cov["gross_directory_sum"] ?? 0)) on paper, which double-counts \(human(cloneOver)) of APFS clone-shared blocks (e.g. Chrome code_sign_clone / agent snapshots). Real volume physical usage is \(human(used)); deleting one clone may free far less than its listed size.")
+            }
             lines.append("WHERE THE SPACE GOES (closed accounting):")
             for b in o.buckets {
                 let pct: Int = used > 0 ? Int((Double(b.bytes) / Double(used)) * 100.0) : 0
@@ -940,30 +967,46 @@ enum MCPServer {
                     tail += "]"
                     var whatShort = n.what
                     if whatShort.count > 135 { whatShort = String(whatShort.prefix(135)) + "…" }
-                    var line = "\(indent)\(human(n.bytes)) · \(n.path)"
+                    func gb2(_ v: Int64) -> String {
+                        v >= 1_000_000_000 ? String(format: "%.2f GB", Double(v) / 1e9) : human(v)
+                    }
+                    var line = "\(indent)\(gb2(n.bytes)) · \(n.path)"
                     // Collapse 1:1 wrapper chains that carry the same tier (e.g. logdir -> hcdn_log)
                     let redundantSingleKid = box.kids.flatMap { ks in
                         n.agentMayTrash && ks.count == 1 && ks[0].node.bytes * 10 >= n.bytes * 9
                             && ks[0].node.tier == n.tier ? ks : nil
                     }
                     if let boxKids = box.kids, !boxKids.isEmpty, redundantSingleKid == nil {
-                        let rem = max(0, n.bytes - n.childrenListedBytes)
-                        if rem >= max(drillMinB, 1_000_000_000) {
-                            line += " (other smaller parts: \(human(rem)))"
-                        }
                         line += " [\(n.category)]"
                         lines.append(line)
                         for k in boxKids { renderBox(k, depth: depth + 1) }
+                        // Every expanded parent must close its budget as an explicit leaf row, so that
+                        // summing the non-expanded (leaf) rows always equals the root total exactly.
+                        let rem = max(0, n.bytes - n.childrenListedBytes)
+                        if rem > 0 {
+                            let childIndent = String(repeating: "  ", count: depth + 2)
+                            var remLine = "\(childIndent)\(gb2(rem)) · \(n.path)/* [unlisted smaller items"
+                            if !n.remainingTopItems.isEmpty {
+                                let names = n.remainingTopItems.prefix(4).map { "\($0.name) (\(human($0.bytes)))" }.joined(separator: ", ")
+                                remLine += ", largest: \(names)"
+                            }
+                            remLine += "]"
+                            lines.append(remLine)
+                        }
                     } else {
                         lines.append("\(line) — \(whatShort) \(tail)")
                     }
                 }
                 for r in roots { renderBox(r, depth: 0) }
-                lines.append("")
                 let rootsBytes = o.breakdownSummary["roots_bytes"] ?? 0
                 let unlisted = max(0, (cov["measured_user_data"] ?? 0) - rootsBytes)
-                lines.append("Breakdown roots cover \(human(rootsBytes)) across \(o.breakdown.count) top-level folders; "
-                    + "another \(human(unlisted)) sits in smaller top-level folders below threshold (all \(o.locations.count) locations are in structured locations[]).")
+                if unlisted > 0 {
+                    let bdPaths = Set(o.breakdown.map { $0.path })
+                    let smallLocs = o.locations.filter { !bdPaths.contains($0.path) }.sorted { $0.bytes > $1.bytes }
+                    let preview = smallLocs.prefix(4).map { "\($0.name) (\(human($0.bytes)))" }.joined(separator: ", ")
+                    lines.append("  \(String(format: "%.2f GB", Double(unlisted) / 1e9)) · \(smallLocs.count) smaller top-level locations below threshold — \(preview) [unlisted top-level]")
+                }
+                lines.append("Leaf-sum rule: every unexpanded line above (including the 'unlisted smaller items' and 'smaller top-level locations' rows) is disjoint; adding their sizes equals the measured user-data total exactly (all \(o.locations.count) locations are in structured locations[]).")
             } else if !o.locations.isEmpty {
                 lines.append("TOP USER-DATA LOCATIONS (full list in structured locations[]):")
                 for l in o.locations.prefix(20) {
