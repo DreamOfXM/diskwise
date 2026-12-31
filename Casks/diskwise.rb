@@ -1,7 +1,7 @@
 # Documentation: https://github.com/DreamOfXM/diskwise/blob/main/docs/homebrew.md
 cask "diskwise" do
-  version "2.4.4"
-  sha256 "75d361820388b102d041188f4c0775ccf48153c5a33461eeae8f0ca4f638aa07"
+  version "2.4.5"
+  sha256 "0a53b5b289da2a2b660e77b11332663c059ae1677e33e913e285377637de6bc8"
 
   url "https://github.com/DreamOfXM/diskwise/releases/download/v#{version}/DiskWise-#{version}-universal.dmg"
   name "DiskWise"
