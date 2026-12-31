@@ -1,7 +1,7 @@
 # Documentation: https://github.com/DreamOfXM/diskwise/blob/main/docs/homebrew.md
 cask "diskwise" do
-  version "2.4.3"
-  sha256 "a9059868e66f16412c63070064d12a2be2698f306089455921b56f829c0620e6"
+  version "2.4.4"
+  sha256 "75d361820388b102d041188f4c0775ccf48153c5a33461eeae8f0ca4f638aa07"
 
   url "https://github.com/DreamOfXM/diskwise/releases/download/v#{version}/DiskWise-#{version}-universal.dmg"
   name "DiskWise"
@@ -18,6 +18,7 @@ cask "diskwise" do
   depends_on macos: :ventura
 
   app "DiskWise.app"
+  binary "#{appdir}/DiskWise.app/Contents/MacOS/diskwise"
 
   uninstall quit: "com.dreamofxm.diskcleaner"
 
