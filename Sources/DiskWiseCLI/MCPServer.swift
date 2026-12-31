@@ -305,7 +305,7 @@ enum MCPServer {
                      "include_breakdown": ["type": "boolean", "description": "Default true. Set false for a faster totals-only overview without drilling into big subfolders."] as [String: Any],
                      "breakdown_min_bytes": ["type": "integer", "description": "Minimum physical bytes for a top-level folder to be included in breakdown (default 500000000 = 500 MB)."] as [String: Any],
                      "drill_min_bytes": ["type": "integer", "description": "Minimum physical bytes for a child branch to be expanded into breakdown children (default 600000000 = 600 MB; smaller ones still appear in parent top_contents)."] as [String: Any],
-                     "breakdown_depth": ["type": "integer", "description": "Max breakdown tree depth below each top-level location (default 4, max 5)."] as [String: Any],
+                     "breakdown_depth": ["type": "integer", "description": "Max breakdown tree depth below each top-level location (default 6, max 7; .app bundles are never expanded internally)."] as [String: Any],
                  ], required: []),
             tool("scan_path",
                  "SCAN ANY PATH (read-only, works outside the cleanup whitelist): measure ANY file or folder "
@@ -465,7 +465,7 @@ enum MCPServer {
                                   includeBreakdown: Bool = true,
                                   breakdownMinBytes: Int64 = 500_000_000,
                                   drillMinBytes: Int64 = 600_000_000,
-                                  breakdownDepth: Int = 4) async -> WholeDiskOverview {
+                                  breakdownDepth: Int = 6) async -> WholeDiskOverview {
         let scope = ScanScope.effective
         let home = homePath()
         var targets: [(name: String, path: String)] = []
@@ -895,14 +895,14 @@ enum MCPServer {
         case "disk_overview":
             let breakdownMinB = (arguments["breakdown_min_bytes"] as? NSNumber)?.int64Value ?? 500_000_000
             let drillMinB = (arguments["drill_min_bytes"] as? NSNumber)?.int64Value ?? 600_000_000
-            let bdDepth = (arguments["breakdown_depth"] as? NSNumber)?.intValue ?? 4
+            let bdDepth = (arguments["breakdown_depth"] as? NSNumber)?.intValue ?? 6
             let o = await wholeDiskOverview(
                 requestAccess: argBool(arguments, "request_access", default: true),
                 forceRequestAccess: argBool(arguments, "force_request_access", default: false),
                 includeBreakdown: argBool(arguments, "include_breakdown", default: true),
                 breakdownMinBytes: max(0, breakdownMinB),
                 drillMinBytes: max(0, drillMinB),
-                breakdownDepth: max(0, min(5, bdDepth)))
+                breakdownDepth: max(0, min(7, bdDepth)))
             let cov = o.coverage
             let used: Int64 = cov["used_physical"] ?? 0
             let accounted: Int64 = cov["accounted"] ?? 0
@@ -924,7 +924,7 @@ enum MCPServer {
                 let roots = o.breakdown.map { BreakdownRenderBox($0) }
                 var pool: [BreakdownRenderBox] = roots.filter { !$0.node.children.isEmpty }
                 var estCount = roots.count
-                let lineBudget = 150
+                let lineBudget = 180
                 while estCount < lineBudget {
                     let expandable = pool.filter { $0.kids == nil }
                     guard let best = expandable.max(by: { $0.node.bytes < $1.node.bytes }) else { break }
@@ -941,7 +941,12 @@ enum MCPServer {
                     var whatShort = n.what
                     if whatShort.count > 135 { whatShort = String(whatShort.prefix(135)) + "…" }
                     var line = "\(indent)\(human(n.bytes)) · \(n.path)"
-                    if let boxKids = box.kids, !boxKids.isEmpty {
+                    // Collapse 1:1 wrapper chains that carry the same tier (e.g. logdir -> hcdn_log)
+                    let redundantSingleKid = box.kids.flatMap { ks in
+                        n.agentMayTrash && ks.count == 1 && ks[0].node.bytes * 10 >= n.bytes * 9
+                            && ks[0].node.tier == n.tier ? ks : nil
+                    }
+                    if let boxKids = box.kids, !boxKids.isEmpty, redundantSingleKid == nil {
                         let rem = max(0, n.bytes - n.childrenListedBytes)
                         if rem >= max(drillMinB, 1_000_000_000) {
                             line += " (other smaller parts: \(human(rem)))"

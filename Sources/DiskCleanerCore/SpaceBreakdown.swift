@@ -120,8 +120,6 @@ public final class InstalledAppIndex {
             let rest = segs.dropFirst().joined(separator: ".")
             if let a = byBundleId[rest] { return a }
         }
-        // Suffix match (e.g. group id without prefix)
-        for (k, a) in byBundleId where k.hasSuffix("." + id) { return a }
         return nil
     }
 
@@ -135,12 +133,11 @@ public final class InstalledAppIndex {
             let direct = apps.filter { a in
                 let n = a.name.lowercased().replacingOccurrences(of: " ", with: "")
                     .replacingOccurrences(of: "-", with: "")
-                return !n.isEmpty && (a.bundleId.isEmpty == false || n.count >= 4)
-                    && (n == compactKey || n.contains(compactKey) || compactKey.contains(n))
+                return !n.isEmpty && (a.bundleId.isEmpty == false || n.count >= 4) && n == compactKey
             }
             if direct.count == 1 { return direct[0] }
             if direct.count > 1 {
-                return direct.sorted { $0.name.count < $1.name.count }.first
+                return direct.sorted { $0.bundleId < $1.bundleId }.first
             }
         }
         let ft = Self.tokens(of: folder)
@@ -171,15 +168,10 @@ public final class InstalledAppIndex {
                 }
             }
         }
-        // Then bundle-id-looking or distinctive folder segments (deepest first)
-        for seg in comps.reversed() {
-            if seg.hasPrefix(".") || seg.contains(" ") || seg.count > 40 { continue }
-            if seg.contains(".") || seg.count >= 5 {
-                if let a = lookup(bundleIdOrDir: seg) { return a }
-            }
-        }
-        for seg in comps.reversed() where seg.count >= 4 && seg != "Library" {
-            if let a = matchFolder(seg) { return a }
+        // Only reverse-DNS bundle-id segments — never arbitrary user folder names
+        // (matching generic ancestors like "Desktop" caused false ".desktop" app ownership).
+        for seg in comps.reversed() where seg.contains(".") && !seg.hasSuffix(".app") {
+            if let a = lookup(bundleIdOrDir: seg) { return a }
         }
         return nil
     }
@@ -274,6 +266,7 @@ public enum SpaceExplainer {
         ".android": ("Android SDK", "Android developer data — virtual device images (AVD) and emulator files.", "simulator"),
         ".docker": ("Docker", "Docker client configuration and CLI plugins.", "developer_toolchain"),
         ".local": ("Local user tools", "User-local binaries, Python/uv tool installs and share data (~/.local).", "developer_toolchain"),
+        ".hermes": ("Hermes", "Hermes agent runtime data — sessions, task state, caches and logs.", "tool_data"),
     ]
     private static let nilOrigin: String? = nil
 
@@ -373,6 +366,36 @@ public enum SpaceExplainer {
             }
         }
 
+        if let cr = path.range(of: "/OrbStack/docker/containers/") {
+            let after = String(path[cr.upperBound...])
+            let cname = after.split(separator: "/").first.map(String.init) ?? lastName
+            let isRoot = after == cname
+            let detail = isRoot
+                ? "Docker container data folder for container '\(cname)' (managed by OrbStack) — writable layer/logs mounted from that container."
+                : "Internal folder '\(lastName)' inside Docker container '\(cname)' writable layer (managed by OrbStack)."
+            return SemanticInfo(
+                what: appendContext(detail),
+                category: "container_data", origin: "Docker / OrbStack",
+                ifDeleted: "Container's writable data/logs are removed; database or service data inside that container is lost unless backed up by volumes.")
+        }
+        if path.hasPrefix(home + "/.workbuddy/") {
+            let rel = String(path.dropFirst((home + "/.workbuddy/").count))
+            let top = rel.split(separator: "/").first.map(String.init) ?? ""
+            if top == "workspace" {
+                return SemanticInfo(what: appendContext("WorkBuddy agent workspace files — files and intermediate outputs created during agent tasks in this machine's WorkBuddy workspaces (not conversation transcripts)."),
+                                    category: "tool_data", origin: "WorkBuddy", ifDeleted: nil)
+            }
+            if top == "binaries" {
+                return SemanticInfo(what: appendContext("WorkBuddy downloaded tool runtimes — managed binaries/runtimes fetched by WorkBuddy; re-downloaded when needed by tools."),
+                                    category: "developer_toolchain", origin: "WorkBuddy", ifDeleted: nil)
+            }
+            if top == "projects" {
+                return SemanticInfo(what: appendContext("WorkBuddy project session records — transcripts/metadata (.jsonl) of past WorkBuddy conversations grouped by project directory. This is conversation history."),
+                                    category: "session_history", origin: "WorkBuddy",
+                                    ifDeleted: "Past WorkBuddy conversation transcripts are lost (history in the app for those sessions disappears); current files on disk are untouched.")
+            }
+        }
+
         if path == home + "/OrbStack" || path.hasPrefix(home + "/OrbStack/") {
             return SemanticInfo(
                 what: appendContext("OrbStack user data folder — Docker data, container storage and VM support files for the OrbStack Linux/Docker environment."),
@@ -391,6 +414,76 @@ public enum SpaceExplainer {
                 what: appendContext("OrbStack virtual machine storage — the Linux VM disk (data.img.raw) and related VM files; every Docker container, image and named volume lives inside."),
                 category: "virtual_machine", origin: "OrbStack",
                 ifDeleted: "Removing the VM disk destroys all Docker containers, images and volumes inside OrbStack. Reclaim unused images with Docker/orb prune commands instead of deleting this folder.")
+        }
+
+        // Inside an installed .app bundle: program internals, never user data.
+        if let appComp = comps.last(where: { $0.hasSuffix(".app") }), path != "/" + comps.joined(separator: "/"),
+           path.contains(appComp + "/") {
+            return SemanticInfo(
+                what: appendContext("Internal folder inside application bundle '\(appComp)' — program code, frameworks and bundled resources, not user data."),
+                category: "app_bundle_internal", origin: String(appComp.dropLast(4)), ifDeleted: nil)
+        }
+
+        // /var/folders/<u>/<g>/{X,T,C} — explain the per-user macOS runtime subtrees explicitly.
+        if let fIdx = comps.indices.first(where: { comps[$0] == "folders" && $0 > 0 && comps[$0 - 1] == "var" }),
+           fIdx + 3 < comps.count {
+            let kind = comps[fIdx + 3]
+            let kindLevel = fIdx + 3
+            if kind == "X" {
+                if comps.count == kindLevel + 1 {
+                    return SemanticInfo(
+                        what: appendContext("macOS code-signature clone area (X) — temporary copies of app bundles created by macOS during code-signature verification (e.g. Chrome code_sign_clone); regenerated automatically by macOS."),
+                        category: "system_temp", origin: "macOS", ifDeleted: nil)
+                }
+                let item = comps[kindLevel + 1]
+                return SemanticInfo(
+                    what: appendContext("Code-signature verification temp clone ('\(item)') under X — temporary app copy generated by macOS for signature checks; recreated on demand by macOS, not user data or browser profiles."),
+                    category: "system_temp", origin: "macOS",
+                    ifDeleted: "Temporary app clone is removed; macOS regenerates it next time verification runs. Does not touch the real app or its profiles.")
+            }
+            if kind == "T", comps.count > kindLevel + 1 {
+                let item = comps[kindLevel + 1]
+                return SemanticInfo(
+                    what: appendContext("Per-user temporary workspace ($TMPDIR/T/\(item)) — temporary working files left by an app or task session; check whether that app or session is still running before removing."),
+                    category: "system_temp", origin: item,
+                    ifDeleted: "Removes temporary working files of that session; never delete T itself. Space for files still open by a running process is freed only after the process closes them.")
+            }
+            if kind == "C", comps.count > kindLevel + 1 {
+                let item = comps[kindLevel + 1]
+                return SemanticInfo(
+                    what: appendContext("Per-user app/system cache folder (C/\(item)) — cached files stored by an app or macOS service under /var/folders, rebuilt on demand."),
+                    category: "cache", origin: item,
+                    ifDeleted: "Cached files are removed and regenerated or re-downloaded on next use.")
+            }
+        }
+
+        // Agent task rollback backups: ~/.gemini/tasks/... (deep folders like user1/c_<hash> land here)
+        if path == home + "/.gemini/tasks" || path.hasPrefix(home + "/.gemini/tasks/") {
+            return SemanticInfo(
+                what: appendContext("Gemini / Antigravity agent task snapshot or rollback backup (.gemini/tasks) — saved copy of a past task's workspace kept for restoring/reviewing that task. It often holds large copied media or project files; deleting it removes old task backups, not your current projects."),
+                category: "task_backup", origin: "Gemini / Antigravity",
+                ifDeleted: "Past task snapshots cannot be restored from DiskWise's Gemini backup feature; current project folders outside .gemini are untouched.")
+        }
+
+        // MobileAsset downloadable OS/system payloads (e.g. iOS Simulator runtime, Siri models)
+        if path.contains("com_apple_MobileAsset_") || (lastName.hasSuffix(".asset") && path.contains("AssetsV2")) {
+            if path.contains("iOSSimulatorRuntime") || path.contains("SimulatorRuntime") {
+                return SemanticInfo(
+                    what: appendContext("iOS Simulator OS runtime image — the iOS operating system image downloaded by Xcode/macOS to boot simulators (separate from individual simulator device data)."),
+                    category: "simulator_runtime", origin: "Xcode / macOS",
+                    ifDeleted: "Removes this iOS simulator OS runtime; simulators on that OS version can no longer boot until re-downloaded. Prefer managing runtimes via Xcode (Settings > Platforms) over manual deletion.")
+            }
+            let assetType = comps.first { $0.hasPrefix("com_apple_MobileAsset_") }
+                .map { String($0.dropFirst("com_apple_MobileAsset_".count)).replacingOccurrences(of: "_", with: " ") }
+            return SemanticInfo(
+                what: appendContext("macOS downloadable system asset (MobileAsset)\(assetType.map { ": " + $0 } ?? "") — system payload managed by macOS softwareupdate/Xcode (voice models, dictionaries, docs or runtimes)."),
+                category: "system_asset", origin: "macOS", ifDeleted: nil)
+        }
+        if path == "/Library/Updates" || path.hasPrefix("/Library/Updates/") {
+            return SemanticInfo(
+                what: appendContext("macOS software update downloads (/Library/Updates) — system update installer packages downloaded by macOS."),
+                category: "system_update", origin: "macOS",
+                ifDeleted: "Downloaded update installers are removed; macOS re-downloads them if an update is still pending.")
         }
 
         let owner = appIndex.ownerApp(forPath: path)
@@ -476,6 +569,14 @@ public enum SpaceExplainer {
         }
 
         // Homebrew / package prefixes
+        if path.hasPrefix("/opt/homebrew/Cellar/") {
+            let after = String(path.dropFirst("/opt/homebrew/Cellar/".count))
+            let formula = after.split(separator: "/").first.map(String.init) ?? lastName
+            return SemanticInfo(
+                what: appendContext("Homebrew formula '\(formula)' — versioned package files installed by brew under Cellar; managed by Homebrew (brew list / brew uninstall)."),
+                category: "package_manager", origin: "Homebrew",
+                ifDeleted: "Removing formula files manually breaks brew bookkeeping; use brew uninstall <formula> if this package is no longer needed.")
+        }
         if path == "/opt" || path.hasPrefix("/opt/homebrew") {
             let detail = path == "/opt" ? "Third-party software installed outside macOS system paths, mostly Homebrew under /opt/homebrew."
                 : "Homebrew prefix (/opt/homebrew) — Cellar formulas, shared SDKs (Flutter, Android command-line tools and system images) and service data/logs under var/."
@@ -499,11 +600,35 @@ public enum SpaceExplainer {
                                 category: hit.0, origin: nil, ifDeleted: nil)
         }
 
-        // Well-known hidden tool folders (~/.gradle, ~/.gemini, ...)
-        let toolPrefix = home + "/" + lowerLast
-        if let hit = toolFolders[lowerLast], path == toolPrefix || path.hasPrefix(toolPrefix + "/") {
-            return SemanticInfo(what: appendContext(hit.what + (owner != nil && hit.origin == nil ? " Associated app: \(owner!.name)." : "")),
-                                category: hit.cat, origin: hit.origin ?? owner?.name,
+        // Build outputs and dependency dirs inside source projects (regenerable by rebuild/install)
+        let buildNames: Set<String> = ["build", ".build", "node_modules", ".venv", "deriveddata", "pods"]
+        if buildNames.contains(lowerLast) || comps.contains("node_modules") || path.contains("/.venv/") || path.contains("/build/") {
+            var probe = URL(fileURLWithPath: path).deletingLastPathComponent().path
+            var projRoot: String? = nil
+            for _ in 0..<6 {
+                if isProjectRoot(probe) { projRoot = probe; break }
+                let parent = URL(fileURLWithPath: probe).deletingLastPathComponent().path
+                if parent == probe { break }
+                probe = parent
+            }
+            if projRoot != nil || lowerLast == "node_modules" || lowerLast == ".venv" {
+                let isDep = lowerLast == "node_modules" || lowerLast == ".venv" || path.contains("node_modules") || path.contains("/.venv/")
+                let projName = projRoot.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "source project"
+                return SemanticInfo(
+                    what: appendContext("\(isDep ? "Dependency environment folder" : "Build output folder") ('\(lastName)') of source project '\(projName)' — \(isDep ? "downloaded packages and virtual-environment files installed by package managers" : "intermediate build artifacts, compiled binaries and libraries generated by build tools"); regenerated by reinstalling dependencies or rebuilding."),
+                    category: isDep ? "developer_dependencies" : "build_output", origin: projName,
+                    ifDeleted: "Regenerable via package install / build for that project; deleting is disruptive only if the project is currently building or cannot fetch dependencies offline.")
+            }
+        }
+
+        // Well-known hidden tool folders (~/.gradle, ~/.gemini, ...), applied to their subtrees too
+        for key in toolFolders.keys.sorted() {
+            let toolPrefix = home + "/" + key
+            guard path == toolPrefix || path.hasPrefix(toolPrefix + "/"), let hit = toolFolders[key] else { continue }
+            let isRoot = path == toolPrefix
+            let subNote = isRoot ? "" : " This subfolder is part of \(hit.origin ?? "that tool")'s data (\(key)/\(lastName))."
+            return SemanticInfo(what: appendContext(hit.what + subNote),
+                                category: hit.cat, origin: hit.origin,
                                 ifDeleted: hit.cat == "cache" ? "Cached downloads are re-fetched on demand next time." : nil)
         }
 
@@ -664,14 +789,14 @@ public enum SpaceBreakdown {
     /// Scan one top-level location ONCE, producing exact DirScan totals (identical rules to
     /// dirSizeReport: skip .Trash at every level, skip symlinks and other mounted devices,
     /// deduplicate hard links by dev+ino) plus a non-overlapping breakdown tree.
-    public static func scanLocation(path: String, maxDepth: Int = 4,
+    public static func scanLocation(path: String, maxDepth: Int = 6,
                                     childMinBytes: Int64 = 600_000_000,
                                     maxChildrenPerNode: Int = 16,
                                     index: VerdictIndex = .shared,
                                     appIndex: InstalledAppIndex = .shared) -> SpaceBreakdownLocationResult {
         let rootPath = URL(fileURLWithPath: path).standardizedFileURL.path
         let fm = FileManager.default
-        let depthLimit = max(0, min(5, maxDepth))
+        let depthLimit = max(0, min(7, maxDepth))
         var rootST = stat()
         guard stat(rootPath, &rootST) == 0 else {
             let emptyNode = SpaceBreakdownNode(
@@ -708,8 +833,14 @@ public enum SpaceBreakdown {
             let mtime = Int(st.st_mtimespec.tv_sec)
             if mtime > newestSec { newestSec = mtime }
             let ext = (fullPath as NSString).pathExtension
-            let entry = PathFileEntry(path: fullPath, bytes: phys, logicalBytes: logi,
-                                      modifiedDays: 0, createdDays: 0)
+            // Only build PathFileEntry when at least one ancestor's Top5 can actually take it.
+            var needBig = false
+            for node in chain where node.bigFiles.count < 5 || phys > node.bigFiles[node.bigFiles.count - 1].bytes {
+                needBig = true
+                break
+            }
+            let entry = needBig ? PathFileEntry(path: fullPath, bytes: phys, logicalBytes: logi,
+                                                modifiedDays: 0, createdDays: 0) : nil
 
             // Direct-child summary keys for each tracked ancestor in chain
             let prefixLen = rootPath.hasSuffix("/") ? rootPath.count : rootPath.count + 1
@@ -721,7 +852,9 @@ public enum SpaceBreakdown {
                 node.logical += logi
                 node.files += 1
                 node.extBytes[ext, default: 0] += phys
-                insertBig(entry, into: &node.bigFiles)
+                if let entry, node.bigFiles.count < 5 || phys > node.bigFiles[node.bigFiles.count - 1].bytes {
+                    insertBig(entry, into: &node.bigFiles)
+                }
                 if idx < parts.count {
                     let ck = String(parts[idx])
                     node.childBytes[ck, default: 0] += phys
@@ -781,14 +914,52 @@ public enum SpaceBreakdown {
         }
 
         func thresholdForChild(depth: Int) -> Int64 {
-            depth <= 2 ? childMinBytes : childMinBytes * 2
+            childMinBytes
+        }
+
+        func isAtomicUnitPath(_ p: String) -> Bool {
+            if p.hasSuffix(".app") || p.hasSuffix(".asset") || p.hasSuffix("/.gemini/tasks") { return true }
+            if let r = p.range(of: "CoreSimulator/Devices/") {
+                let after = p[r.upperBound...]
+                if !after.isEmpty && !after.contains("/") { return true }  // UDID root
+            }
+            if let r = p.range(of: "/OrbStack/docker/containers/") {
+                let after = p[r.upperBound...]
+                if !after.isEmpty && !after.contains("/") { return true }  // container root
+            }
+            return false
+        }
+
+        // Structural pass-through directories with no cleanup tier of their own collapse so the
+        // tree shows decision-level items (specific simulator, log folder, clone folder) directly.
+        let splicableCats: Set<String> = ["folder", "system_temp"]
+        let genericWrapperNames: Set<String> = ["Data", "Documents"]
+        func isWrapperToSplice(_ n: SpaceBreakdownNode) -> Bool {
+            guard n.tier == VerdictTier.unknown.rawValue,
+                  splicableCats.contains(n.category) || genericWrapperNames.contains(n.name),
+                  !n.children.isEmpty, n.bytes > 0 else { return false }
+            let parentName = URL(fileURLWithPath: n.path).deletingLastPathComponent().lastPathComponent
+            if parentName == "Containers" || parentName == "Group Containers" || parentName == "Application Support" {
+                return false
+            }
+            return Double(n.childrenListedBytes) / Double(n.bytes) >= 0.6
         }
 
         func buildNode(_ acc: NodeAcc) -> SpaceBreakdownNode {
             let rawKids = (childrenOf[acc.path] ?? []).filter { $0.bytes > 0 }.sorted { $0.bytes > $1.bytes }
             let minB = thresholdForChild(depth: acc.depth + 1)
-            let chosen = depthLimit > acc.depth ? Array(rawKids.filter { $0.bytes >= minB }.prefix(maxChildrenPerNode)) : []
-            let builtChildren = chosen.map { buildNode($0) }
+            let chosen = (depthLimit > acc.depth && !isAtomicUnitPath(acc.path))
+                ? Array(rawKids.filter { $0.bytes >= minB }.prefix(maxChildrenPerNode)) : []
+            var builtChildren: [SpaceBreakdownNode] = []
+            for k in chosen {
+                let node = buildNode(k)
+                if isWrapperToSplice(node) {
+                    builtChildren.append(contentsOf: node.children)
+                } else {
+                    builtChildren.append(node)
+                }
+            }
+            builtChildren.sort { $0.bytes > $1.bytes }
             let listed = builtChildren.reduce(Int64(0)) { $0 + $1.bytes }
 
             let topContents = acc.childBytes.sorted { $0.value > $1.value }.prefix(4)

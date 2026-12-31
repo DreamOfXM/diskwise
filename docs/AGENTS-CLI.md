@@ -235,7 +235,7 @@ MCP 仅在 Homebrew / GitHub 直链版可用；Mac App Store 版不带 CLI 且�
 
 | 工具 | 说明 |
 |---|---|
-| `disk_overview(request_access?, force_request_access?, include_breakdown?, breakdown_min_bytes?, drill_min_bytes?, breakdown_depth?)` | 只读：整盘账 + **大头拆解（disclosure-first）**——闭合账（每块空间都有归属）、非重叠 `breakdown[]` 树（默认 ≥500MB 的位置拆到 4 层、子项 ≥600MB 展开，每个节点带 `what`/`category`/`origin`/`tier`/`what_source` 与互不重叠的 `children[]`），文本树贪心优先展开最大分支并对账已列/未列字节；`breakdown_summary` 给出根合计。另含 `access` 权限披露。回答「磁盘空间都去哪了、这几百 G 到底是什么」用它 |
+| `disk_overview(request_access?, force_request_access?, include_breakdown?, breakdown_min_bytes?, drill_min_bytes?, breakdown_depth?)` | 只读：整盘账 + **大头拆解（disclosure-first）**——闭合账（每块空间都有归属）、非重叠 `breakdown[]` 树（默认 ≥500MB 的位置拆到 6 层、子项 ≥600MB 展开，每个节点带 `what`/`category`/`origin`/`tier`/`what_source` 与互不重叠的 `children[]`），文本树贪心优先展开最大分支并对账已列/未列字节；`breakdown_summary` 给出根合计。另含 `access` 权限披露。回答「磁盘空间都去哪了、这几百 G 到底是什么」用它 |
 | `open_access_settings()` | 打开系统设置「隐私与安全性 → 完全磁盘访问权限」。当扫描报读不到的目录时调它——macOS 不允许程序自己授权，必须由人勾；新拉起的扫描子进程通常立即继承权限，若仍报未授权则重启客户端的 MCP 连接后重扫 |
 | `scan_disk(category?, min_bytes?, request_access?, force_request_access?)` | 只读：**只能删的清单**——知识库认识的位置，不是整盘用量。它的合计远小于盘的已用空间，这是设计如此；要查空间去向用 `disk_overview` |
 | `scan_path(path, limit?, top_files?, request_access?, force_request_access?)` | 只读：**任意路径下钻**（不限知识库白名单）——直接子项大小排行、最大文件 Top N、按创建时间（birthtime）的近 7/14/30 天新增字节与按修改时间（mtime）的改动字节，以及一级子项增长排行。返回物理/逻辑字节、`partial` 与受阻路径列表。查「某个目录最近为什么暴涨」用它 |

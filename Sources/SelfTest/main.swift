@@ -2771,6 +2771,32 @@ do {
           "模拟器画像：device.plist 解析出机型与运行状态（\(String(describing: simLbl))）")
     check(SpaceExplainer.quickExplain(path: "/private", isDir: true, bytes: 100).category == "system_temp",
           "语义兜底：/private 识别为 macOS 运行时/临时存储而非普通文件夹")
+    // 4c) ownerApp 不得把桌面父目录误认成 bundle id 后缀（如 ai.opencode.desktop）
+    let fakeAppsRoot = sbRoot + "/fakeapps"
+    let ocAppInfo = fakeAppsRoot + "/OpenCode.app/Contents"
+    try? fm.createDirectory(atPath: ocAppInfo, withIntermediateDirectories: true)
+    try? NSDictionary(dictionary: ["CFBundleIdentifier": "ai.opencode.desktop", "CFBundleName": "OpenCode"])
+        .write(toFile: ocAppInfo + "/Info.plist", atomically: true)
+    let fakeIdx = InstalledAppIndex(searchDirs: [fakeAppsRoot])
+    check(fakeIdx.ownerApp(forPath: "/Users/someone/Desktop/天道") == nil,
+          "App 归属：桌面文件夹不再因 .desktop 后缀误判为 OpenCode")
+    check(fakeIdx.ownerApp(forPath: "/Users/someone/Library/Containers/ai.opencode.desktop/Data")?.bundleId == "ai.opencode.desktop",
+          "App 归属：真正的容器 bundle id 仍准确命中对应 App")
+    // 4d) 过道目录折叠与原子单元不展开时，树依然互不重叠、sum(children) <= parent.bytes
+    let appDir = sbRoot + "/BigDemo.app/Contents"
+    try? fm.createDirectory(atPath: appDir, withIntermediateDirectories: true)
+    try? Data(repeating: 0x55, count: 800_000).write(to: URL(fileURLWithPath: appDir + "/huge.bin"))
+    let deepRes = SpaceBreakdown.scanLocation(path: sbRoot, maxDepth: 6, childMinBytes: 10_000, index: sbIdx)
+    overlapOK = true
+    walkCheck(deepRes.node)
+    var appLeaked = false
+    func checkNoAppInside(_ n: SpaceBreakdownNode) {
+        if n.path.contains("BigDemo.app/") { appLeaked = true }
+        for c in n.children { checkNoAppInside(c) }
+    }
+    checkNoAppInside(deepRes.node)
+    check(overlapOK && !appLeaked && deepRes.node.bytes == deepRes.scan.bytes,
+          "SpaceBreakdown 折叠与 .app 叶子约束下：非重叠、sum<=parent、总量对账通过")
     try? fm.removeItem(atPath: sbRoot)
 
     // 5) PathExplorer 子项带 what/tier

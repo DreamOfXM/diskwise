@@ -395,7 +395,7 @@ func agentItem(_ c: AgentPathCheck, bytes: Int64) -> AgentItem {
         var whatSource = "knowledge_base"
         if let sim = SpaceExplainer.simulatorDeviceLabel(path: c.url.path) {
             // 知识库只写了「所有模拟器磁盘」的通用说明；附上 device.plist 的具体机型与开关机状态
-            let label = "iOS simulator device '\(sim.name)' (\(sim.state)) — simulated device disk holding OS data, installed apps and app data."
+            let label = "'\(sim.name)' iOS simulator device (\(sim.state)) —"
             what = (what != nil ? label + " " + what! : label)
             whatSource = "knowledge_base+device_plist"
         }
