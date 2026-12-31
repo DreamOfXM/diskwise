@@ -235,14 +235,14 @@ MCP 仅在 Homebrew / GitHub 直链版可用；Mac App Store 版不带 CLI 且�
 
 | 工具 | 说明 |
 |---|---|
-| `disk_overview(request_access?, force_request_access?, include_breakdown?, breakdown_min_bytes?, drill_min_bytes?, breakdown_depth?)` | 只读：整盘账 + **大头拆解（disclosure-first）**——闭合账（每块空间都有归属）、非重叠 `breakdown[]` 树（默认 ≥500MB 的位置拆到 6 层、子项 ≥600MB 展开，每个节点带 `what`/`category`/`origin`/`tier`/`what_source` 与互不重叠的 `children[]`），文本树贪心优先展开最大分支并对账已列/未列字节；`breakdown_summary` 给出根合计。另含 `access` 权限披露。回答「磁盘空间都去哪了、这几百 G 到底是什么」用它 |
+| `disk_overview(request_access?, force_request_access?, include_breakdown?, breakdown_min_bytes?, drill_min_bytes?, breakdown_depth?)` | 只读：整盘账 + **大头拆解（disclosure-first）**——闭合账（每块空间都有归属）、非重叠 `breakdown[]` 树（默认 ≥500MB 的位置拆到 6 层、子项 ≥600MB 展开，每个节点带 `what`/`category`/`origin`/`tier`/`what_source` 与互不重叠的 `children[]`），文本树贪心优先展开最大分支并对账已列/未列字节；`breakdown_summary` 给出根合计。`breakdown` 节点另带 `private_bytes` / `reclaim_bytes` / `shared_clone_bytes`（见下方「名义大小 ≠ 实际释放」），文本树主数字直接显示 `reclaim_bytes` 并在括注里给出 `gross`。另含 `access` 权限披露。回答「磁盘空间都去哪了、这几百 G 到底是什么」用它 |
 | `open_access_settings()` | 打开系统设置「隐私与安全性 → 完全磁盘访问权限」。当扫描报读不到的目录时调它——macOS 不允许程序自己授权，必须由人勾；新拉起的扫描子进程通常立即继承权限，若仍报未授权则重启客户端的 MCP 连接后重扫 |
 | `scan_disk(category?, min_bytes?, request_access?, force_request_access?)` | 只读：**只能删的清单**——知识库认识的位置，不是整盘用量。它的合计远小于盘的已用空间，这是设计如此；要查空间去向用 `disk_overview` |
 | `scan_path(path, limit?, top_files?, request_access?, force_request_access?)` | 只读：**任意路径下钻**（不限知识库白名单）——直接子项大小排行、最大文件 Top N、按创建时间（birthtime）的近 7/14/30 天新增字节与按修改时间（mtime）的改动字节，以及一级子项增长排行。返回物理/逻辑字节、`partial` 与受阻路径列表。查「某个目录最近为什么暴涨」用它 |
 | `scan_project_assets(roots?, min_bytes?, stale_days?, request_access?, force_request_access?)` | 只读：**白名单看不到的那部分**——项目内部的可再生资产（模型权重、node_modules、.venv、构建产物、历史跑分）。按 inode 去重硬链接（HuggingFace 的 snapshots/blobs 只算一次），资产根互不嵌套、按物理字节 `st_blocks×512` 计量并另给 `logical_bytes`，每个资产带恢复方式。把报出的路径交给 `plan_cleanup` 才真正进清理流程 |
 | `scan_unused(roots?, min_bytes?, stale_days?, request_access?, force_request_access?)` | 只读：**建议层**——很久没打开的应用、旧会话历史、备份/快照、同一工具的多个版本、装完没删的安装包、没人管的旧项目、应用卸载后留下的数据、废纸篓。每条带 `recommend`：`safe` / `review` / `keep` / `blocked`（附 `blocked_reason` 与 `user_action`）。体积是物理占盘。**只给建议，不删任何东西** |
-| `explain_path(path)` | 只读：一个路径的完整画像与拒绝原因。文本显式打印 `What:`（附 `[what_source=...]`）与 `If deleted:`；知识库未命中时 `what` 由已安装 App 归属、路径语义（模拟器名/容器/日志/模型等）与文件类型构成兜底推断（`what_source=inferred_profile`），`tier` 仍为 `unknown`，不会冒充知识库结论 |
-| `plan_cleanup(paths[], user_approved?)` | 只读：生成计划。**description 要求模型把摘要给用户看、取得同意后再执行**。知识库外的 `unknown_to_knowledge_base` / `not_a_known_location` 项，以及 `$TMPDIR`（`/var/folders/.../T/`）下的子项（严格模式返回 `needs_human_approval`），在用户明确同意后传 `user_approved: true` 才放行；`may_lose_data` / `protected` / `symlink` 即使传了也拒。若部分或全部被拒，返回文本与 `structured.refused` 逐项列出拒绝原因（不会只报一句 `invalid_path`） |
+| `explain_path(path)` | 只读：一个路径的完整画像与拒绝原因。文本显式打印 `What:`（附 `[what_source=...]`）与 `If deleted:`；知识库未命中时 `what` 由已安装 App 归属、路径语义（模拟器名/容器/日志/模型等）与文件类型构成兜底推断（`what_source=inferred_profile`），`tier` 仍为 `unknown`，不会冒充知识库结论。对 ≥8MB 的路径另算并返回 `reclaim_bytes`（删除整项预计真实释放的物理字节）与共享块说明 |
+| `plan_cleanup(paths[], user_approved?)` | 只读：生成计划。**description 要求模型把摘要给用户看、取得同意后再执行**。计划含 `estimated_reclaim_bytes`（所有入选项去嵌套后的预计真实物理释放量），文本同时给出 nominal size 与 estimated real physical space freed；两者差值 >100MB 时显式警告模型不要向用户承诺按名义体积释放。知识库外的 `unknown_to_knowledge_base` / `not_a_known_location` 项，以及 `$TMPDIR`（`/var/folders/.../T/`）下的子项（严格模式返回 `needs_human_approval`），在用户明确同意后传 `user_approved: true` 才放行；`may_lose_data` / `protected` / `symlink` 即使传了也拒。若部分或全部被拒，返回文本与 `structured.refused` 逐项列出拒绝原因（不会只报一句 `invalid_path`） |
 | `execute_cleanup(plan_id)` | 按计划移入废纸篓（可撤销，`destructiveHint: false`）。**移入废纸篓不等于立即释放磁盘空间**：返回 `space_reclaimed_now: false` 并提示需清空废纸篓后才真正回收，附带 `undo` 撤销编号。单条失败返回 `reason`（权限问题为 `permission_denied`）、`detail`、`next_step`，整包失败时尽量给出可拆分重试的子路径 `suggested_subpaths` |
 | `undo_cleanup(operation_id?)` | 整单恢复 |
 | `cleanup_history(limit?)` | 只读：最近操作 |
@@ -256,6 +256,22 @@ MCP 仅在 Homebrew / GitHub 直链版可用；Mac App Store 版不带 CLI 且�
 `unknown` 只表示知识库没收录这个固定位置（此时看 `what_source` 区分词条结论与画像推断），
 能不能删仍以 `tier` / `agent_may_trash` / `refusal` 为准。把大头摆给用户、让用户自己判断要不要删，
 缓存白名单（`scan_disk`）只是其中可安全清理的子集。
+
+**名义大小 ≠ 实际释放（2.4.5 起的 APFS 克隆口径）**：APFS 的克隆文件（`clonefile`，常见于
+`code_sign_clone`、pnpm store、编辑器/Agent 快照回滚目录、拷贝的大视频）共享同一份物理数据块，
+但每个文件的 `st_blocks` 都把整块算满，`du` 和 Finder 也照样按全量相加。结果就是「显示 30G，
+删完清空废纸篓只释放几 MB」——因为块还被目录外的引用持有。
+- 三个口径分开看：`bytes` 是名义物理分配（`st_blocks×512` 合计，反映它「看起来占多大」）；
+  `private_bytes` 是该子树文件独占的数据块；`reclaim_bytes` 是**把该子树整体删掉并清空废纸篓后
+  预计真正释放的字节** = `private_bytes` + 全部引用都在该子树内集齐的克隆组共享块（越界保护夹在 `[0, bytes]`）。
+- `shared_clone_bytes = bytes - reclaim_bytes` 主要是被外部引用共享、**本次单独删除不会释放**的部分。
+- 测量走 `getattrlist` / `getattrlistbulk` 的 `ATTR_CMNEXT_PRIVATESIZE` / `CLONEID` / `CLONE_REFCNT`
+  （普通用户可读，无需 root）。对子树内节点的 `reclaim_bytes` 满足子项之和 ≤ 父项（跨子项共享的块只在公共祖先集齐时计入）。
+- **跨目录引用边界**：如果两份克隆分别位于两个不同目录（例如桌面视频与 `~/Movies` 下的转码副本互为克隆），
+  单独看其中任何一个目录，`reclaim_bytes` 都不会把这份共享块算进去（各自显示可能远小于 `bytes`，甚至接近 0）；
+  只有两份一起删（或外部引用退出/删除后），这块空间才会真正释放。向用户解释时必须区分「单独删这一项」与「两处一起删」。
+- 成本提示：读取克隆属性走批量接口，整盘 `disk_overview`（含 breakdown）实测约 2 分钟级；客户端若有
+  60s 工具超时，可用 `include_breakdown: false` 只要汇总账，或用 `explain_path` 对单个大项单独测量。`scan_disk` 不逐大项重扫 `reclaim_bytes`。
 
 **四个工具各管一段，别拿错**：
 - `disk_overview` 回答「盘满是因为什么、大头是什么」（整盘量体积 + `breakdown` 非重叠拆解树，每块有归属）。

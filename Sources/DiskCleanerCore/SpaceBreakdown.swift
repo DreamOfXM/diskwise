@@ -728,6 +728,9 @@ public struct SpaceBreakdownNode: Encodable {
     public let largestFiles: [String]
     public let childrenListedBytes: Int64
     public let remainingTopItems: [BreakdownChildSummary]
+    public let privateBytes: Int64
+    public let reclaimBytes: Int64
+    public let sharedCloneBytes: Int64
     public let children: [SpaceBreakdownNode]
 
     enum CodingKeys: String, CodingKey {
@@ -743,6 +746,9 @@ public struct SpaceBreakdownNode: Encodable {
         case largestFiles = "largest_files"
         case childrenListedBytes = "children_listed_bytes"
         case remainingTopItems = "remaining_top_items"
+        case privateBytes = "private_bytes"
+        case reclaimBytes = "reclaim_bytes"
+        case sharedCloneBytes = "shared_clone_bytes"
     }
 }
 
@@ -767,6 +773,7 @@ public enum SpaceBreakdown {
         var extBytes: [String: Int64] = [:]
         var childBytes: [String: Int64] = [:]
         var bigFiles: [PathFileEntry] = []
+        var pool = CloneSpacePool()  // accumulated for this node's whole subtree during the single walk
 
         init(path: String, parentPath: String?, depth: Int, isDir: Bool = true) {
             self.path = path
@@ -808,7 +815,8 @@ public enum SpaceBreakdown {
                 whatSource: "inferred_profile", tier: "unknown",
                 agentMayTrash: false, humanMayTrash: false, refusal: "not_found",
                 ifDeleted: nil, topContents: [], topFileTypes: [], largestFiles: [],
-                childrenListedBytes: 0, remainingTopItems: [], children: [])
+                childrenListedBytes: 0, remainingTopItems: [],
+                privateBytes: 0, reclaimBytes: 0, sharedCloneBytes: 0, children: [])
             return SpaceBreakdownLocationResult(scan: DirScan(), node: emptyNode)
         }
         let rootIsDir = (rootST.st_mode & S_IFMT) == S_IFDIR
@@ -829,10 +837,10 @@ public enum SpaceBreakdown {
             let chain: [NodeAcc]
         }
 
-        func recordFile(st: stat, fullPath: String, chain: [NodeAcc]) {
-            let phys = Int64(st.st_blocks) * 512
-            let logi = Int64(st.st_size)
-            let mtime = Int(st.st_mtimespec.tv_sec)
+        func recordFile(item: BulkDirItem, fullPath: String, chain: [NodeAcc]) {
+            let phys = item.bytes
+            let logi = item.logicalBytes
+            let mtime = item.mtimeSec
             if mtime > newestSec { newestSec = mtime }
             let ext = (fullPath as NSString).pathExtension
             // Only build PathFileEntry when at least one ancestor's Top5 can actually take it.
@@ -849,6 +857,7 @@ public enum SpaceBreakdown {
             let rel = String(fullPath.dropFirst(prefixLen))
             let parts = rel.split(separator: "/", maxSplits: depthLimit + 1, omittingEmptySubsequences: true)
 
+            for n in chain { n.pool.addFile(privBytes: phys, allocBytes: phys, info: item.physInfo) }
             for (idx, node) in chain.enumerated() {
                 node.bytes += phys
                 node.logical += logi
@@ -867,8 +876,9 @@ public enum SpaceBreakdown {
         if rootIsDir {
             var stack: [Frame] = [Frame(path: rootPath, depth: 0, chain: [rootAcc])]
             while let frame = stack.popLast() {
-                guard let items = try? fm.contentsOfDirectory(atPath: frame.path) else {
-                    switch probeErrno(frame.path) {
+                var openErr: Int32 = 0
+                guard let items = bulkReadDir(atPath: frame.path, outErr: &openErr) else {
+                    switch openErr {
                     case EPERM:
                         fdaPaths.insert(frame.path)
                         for n in frame.chain { n.partial = true }
@@ -879,15 +889,12 @@ public enum SpaceBreakdown {
                     }
                     continue
                 }
-                for name in items {
-                    if name == ".Trash" { continue }
-                    let p = (frame.path as NSString).appendingPathComponent(name)
-                    var st = stat()
-                    if lstat(p, &st) != 0 { continue }
-                    let mode = st.st_mode & S_IFMT
-                    if mode == S_IFLNK { symlinksSkipped += 1; continue }
-                    if mode == S_IFDIR {
-                        if let d = rootDev, st.st_dev != d { crossVolumeSkipped += 1; continue }
+                for item in items {
+                    if item.name == ".Trash" { continue }
+                    let p = (frame.path as NSString).appendingPathComponent(item.name)
+                    if item.kind == .symlink { symlinksSkipped += 1; continue }
+                    if item.kind == .dir {
+                        if let d = rootDev, item.dev != d { crossVolumeSkipped += 1; continue }
                         let subDepth = frame.depth + 1
                         var newChain = frame.chain
                         if subDepth <= depthLimit {
@@ -898,16 +905,22 @@ public enum SpaceBreakdown {
                         stack.append(Frame(path: p, depth: subDepth, chain: newChain))
                         continue
                     }
-                    if st.st_nlink > 1 {
-                        let key = "\(st.st_dev)-\(st.st_ino)"
+                    guard item.kind == .file else { continue }
+                    if item.nlink > 1 {
+                        let key = "\(item.dev)-\(item.ino)"
                         if seenHardLinks.contains(key) { continue }
                         seenHardLinks.insert(key)
                     }
-                    recordFile(st: st, fullPath: p, chain: frame.chain)
+                    recordFile(item: item, fullPath: p, chain: frame.chain)
                 }
             }
         } else {
-            recordFile(st: rootST, fullPath: rootPath, chain: [rootAcc])
+            let ri = BulkDirItem(name: URL(fileURLWithPath: rootPath).lastPathComponent, kind: .file, dev: rootST.st_dev,
+                                  ino: UInt64(rootST.st_ino), nlink: Int(rootST.st_nlink),
+                                  bytes: Int64(rootST.st_blocks) * 512, logicalBytes: Int64(rootST.st_size),
+                                  mtimeSec: Int(rootST.st_mtimespec.tv_sec),
+                                  physInfo: physicalAllocInfo(atPath: rootPath) ?? PhysicalAllocInfo(allocBytes: Int64(rootST.st_blocks)*512, privateBytes: Int64(rootST.st_blocks)*512, cloneId: 0, refCount: 1))
+            recordFile(item: ri, fullPath: rootPath, chain: [rootAcc])
         }
 
         var childrenOf: [String: [NodeAcc]] = [:]
@@ -1005,7 +1018,8 @@ public enum SpaceBreakdown {
                 whatSource = "inferred_profile"
             }
 
-            return SpaceBreakdownNode(
+            let reclaimBytes = acc.pool.reclaimableBytes(grossBytes: acc.bytes)
+            let nodeOut = SpaceBreakdownNode(
                 path: acc.path, name: URL(fileURLWithPath: acc.path).lastPathComponent,
                 bytes: acc.bytes, logicalBytes: max(acc.logical, acc.bytes), files: acc.files,
                 isDir: acc.isDir, partial: acc.partial || builtChildren.contains(where: { $0.partial }),
@@ -1016,7 +1030,10 @@ public enum SpaceBreakdown {
                 ifDeleted: item.ifDeleted ?? semantic.ifDeleted,
                 topContents: topContents, topFileTypes: mixResult.top,
                 largestFiles: acc.bigFiles.map { $0.path },
-                childrenListedBytes: listed, remainingTopItems: remainingTopItems, children: builtChildren)
+                childrenListedBytes: listed, remainingTopItems: remainingTopItems,
+                privateBytes: acc.pool.privSum, reclaimBytes: reclaimBytes,
+                sharedCloneBytes: max(0, acc.bytes - reclaimBytes), children: builtChildren)
+            return nodeOut
         }
 
         let scan = DirScan(bytes: rootAcc.bytes, logicalBytes: rootAcc.logical, files: rootAcc.files,

@@ -4,6 +4,7 @@ import Foundation
 
 // 自检：知识库 / 路径展开 / 通配 / 移废纸篓+撤销 / 保护规则 / 占盘统计。
 // 全部在 /tmp 里做，不碰用户数据。任一失败打印 FAIL 并以非零退出。
+setvbuf(stdout, nil, _IONBF, 0)
 var failures = 0
 
 func check(_ cond: Bool, _ msg: String) {
@@ -2815,6 +2816,90 @@ do {
     let iqPath = expandHome("~/Library/Containers/com.iqiyi.player/Data/Documents/logdir")
     let iqV = realIdx2.verdict(for: iqPath)
     check(iqV.tier == .safe && iqV.exact, "新知识库：爱奇艺 logdir 判为 safe exact（实得 \(iqV.tier.rawValue)）")
+}
+
+
+// ── 2.4.5 APFS 克隆共享物理块与真实可回收量验证（clonefile + getattrlist + statfs） ──
+do {
+    let cpRoot = "/tmp/dw-clone-selftest-\(UUID().uuidString)"
+    try? fm.createDirectory(atPath: cpRoot + "/d1", withIntermediateDirectories: true)
+    try? fm.createDirectory(atPath: cpRoot + "/d2", withIntermediateDirectories: true)
+    try? fm.createDirectory(atPath: cpRoot + "/both", withIntermediateDirectories: true)
+
+    let chunk = 1 << 20
+    let bytes32 = (0..<chunk).map { UInt8(($0 * 19 + 5) & 0xff) }
+    func writeMB(_ path: String, _ mb: Int) {
+        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        if fd >= 0 {
+            bytes32.withUnsafeBytes { ptr in
+                for _ in 0..<mb { _ = write(fd, ptr.baseAddress, chunk) }
+            }
+            close(fd)
+        }
+    }
+
+    writeMB(cpRoot + "/d1/a.bin", 32)
+    let clR = (cpRoot + "/d1/a.bin").withCString { src in
+        (cpRoot + "/d2/b.bin").withCString { dst in clonefile(src, dst, 0) }
+    }
+    check(clR == 0, "克隆测试夹具：clonefile 创建成功")
+
+    writeMB(cpRoot + "/both/orig.bin", 32)
+    _ = (cpRoot + "/both/orig.bin").withCString { src in
+        (cpRoot + "/both/copy.bin").withCString { dst in clonefile(src, dst, 0) }
+    }
+
+    let d2Est = measureReclaimEstimate(atPath: cpRoot + "/d2")
+    check(d2Est.grossBytes >= 32_000_000 && d2Est.reclaimBytes < 1_000_000,
+          "克隆物理测算：组外仍有引用的克隆目录名义 32MB、实际独占/预计释放接近 0（gross=\(d2Est.grossBytes), reclaim=\(d2Est.reclaimBytes)）")
+
+    let bothEst = measureReclaimEstimate(atPath: cpRoot + "/both")
+    // orig + its clone physically store ONE 32MB block; deleting both references frees that single 32MB block.
+    check(bothEst.reclaimBytes > 30_000_000 && bothEst.reclaimBytes < 36_000_000,
+          "克隆物理测算：同组两个克隆物理上只占一份 32MB 块，整组删除预测释放一份而非两份（reclaim=\(bothEst.reclaimBytes)）")
+
+    let sbIdx2 = VerdictIndex(entries: loadSafetyEntries(from: _dbURL))
+    let locRes = SpaceBreakdown.scanLocation(path: cpRoot, maxDepth: 3, childMinBytes: 1_000_000, index: sbIdx2)
+    check(locRes.node.reclaimBytes <= locRes.node.bytes && locRes.node.sharedCloneBytes >= 30_000_000,
+          "SpaceBreakdown 节点输出 clone 修正后的 reclaim_bytes 与 shared_clone_bytes")
+
+    var reclaimOrderOK = true
+    func checkReclaimOrder(_ n: SpaceBreakdownNode) {
+        let kidSum = n.children.reduce(Int64(0)) { $0 + $1.reclaimBytes }
+        if !n.children.isEmpty && kidSum > n.reclaimBytes + 1024 { reclaimOrderOK = false }
+        for c in n.children { checkReclaimOrder(c) }
+    }
+    checkReclaimOrder(locRes.node)
+    check(reclaimOrderOK, "SpaceBreakdown reclaim_bytes 满足 sum(children) <= parent 非重叠约束")
+
+    let homeShim = "/tmp/dw-clone-home-\(UUID().uuidString)"
+    setenv("DISKWISE_HOME_SHIM", homeShim, 1)
+    let expClone = await agentExplain(path: cpRoot + "/d2/b.bin")
+    unsetenv("DISKWISE_HOME_SHIM")
+    check(expClone.reclaimBytes != nil && (expClone.reclaimBytes ?? Int64.max) < expClone.bytes,
+          "agentExplain 返回 reclaim_bytes 且低于克隆文件名义大小")
+
+    func freeBytes() -> Int64 {
+        var st = statfs()
+        _ = statfs(cpRoot, &st)
+        return Int64(st.f_bavail) * Int64(st.f_bsize)
+    }
+    let f0 = freeBytes()
+    try? fm.removeItem(atPath: cpRoot + "/d2/b.bin")
+    let f1 = freeBytes()
+    try? fm.removeItem(atPath: cpRoot + "/d1/a.bin")
+    let f2 = freeBytes()
+    check(f1 - f0 < 4_000_000 && f2 - f1 > 25_000_000,
+          "克隆物理测算经 statfs 实测闭环：删单克隆几乎不释放，再删最后一个引用才释放 32MB（Δ1=\(f1-f0), Δ2=\(f2-f1)）")
+
+    let fb0 = freeBytes()
+    try? fm.removeItem(atPath: cpRoot + "/both")
+    let fb1 = freeBytes()
+    check(fb1 - fb0 > 28_000_000 && fb1 - fb0 < 36_000_000,
+          "statfs 实测删除同组双克隆目录：真实释放恰为一份共享块 32MB（Δ=\(fb1 - fb0)）")
+
+    try? fm.removeItem(atPath: cpRoot)
+    try? fm.removeItem(atPath: homeShim)
 }
 
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")

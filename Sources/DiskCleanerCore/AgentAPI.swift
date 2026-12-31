@@ -67,6 +67,10 @@ public struct AgentItem: Codable {
     public let source: String?
     /// `what` 的来源：knowledge_base | inferred_profile（what 与 tier 解耦的凭据）。
     public let whatSource: String?
+    /// 考虑 APFS 克隆共享块后，删掉该项（清空废纸篓后）预计真正释放的物理字节；未测算时为 nil。
+    public let reclaimBytes: Int64?
+    /// 名义大小中被克隆共享占据、外部引用仍在时删了也不释放的水分（bytes - reclaim_bytes）。
+    public let sharedCloneBytes: Int64?
 
     enum CodingKeys: String, CodingKey {
         case path, bytes, name, tier, exact, what, refusal, source
@@ -75,12 +79,15 @@ public struct AgentItem: Codable {
         case agentMayTrash = "agent_may_trash"
         case humanMayTrash = "human_may_trash"
         case whatSource = "what_source"
+        case reclaimBytes = "reclaim_bytes"
+        case sharedCloneBytes = "shared_clone_bytes"
     }
 
     init(path: String, bytes: Int64, name: String?, tier: String, exact: Bool,
          what: String?, ifDeleted: String?, howToRestore: String?,
          agentMayTrash: Bool, humanMayTrash: Bool, refusal: AgentRefusal?,
-         source: String? = nil, whatSource: String? = nil) {
+         source: String? = nil, whatSource: String? = nil,
+         reclaimBytes: Int64? = nil, sharedCloneBytes: Int64? = nil) {
         self.path = path
         self.bytes = bytes
         self.name = name
@@ -94,6 +101,8 @@ public struct AgentItem: Codable {
         self.refusal = refusal
         self.source = source
         self.whatSource = whatSource
+        self.reclaimBytes = reclaimBytes
+        self.sharedCloneBytes = sharedCloneBytes
     }
 }
 
@@ -107,6 +116,8 @@ public struct AgentPlan: Codable {
     /// 去嵌套后的真实可腾出：互相套着的路径只数最外面那个，
     /// 按条目 bytes 直接相加会虚高（缓存页全选实测虚高过 5.5 GB）。
     public let totalBytes: Int64
+    /// 按克隆独占块修正后的预计真实物理释放量（清空废纸篓后），且已按最外层路径去嵌套。
+    public let estimatedReclaimBytes: Int64
 
     enum CodingKeys: String, CodingKey {
         case planId = "plan_id"
@@ -114,6 +125,7 @@ public struct AgentPlan: Codable {
         case expiresAt = "expires_at"
         case items, refused
         case totalBytes = "total_bytes"
+        case estimatedReclaimBytes = "estimated_reclaim_bytes"
     }
 }
 
@@ -385,7 +397,14 @@ func agentPipeline(_ raw: String, index: VerdictIndex) -> AgentPathCheck {
 
 /// 把管线结果装配成对外画像。解释字段查 en 词表，查不到回落中文原文——
 /// 宁可中英混排，也不在现场编一句英文。
-func agentItem(_ c: AgentPathCheck, bytes: Int64) -> AgentItem {
+func agentItem(_ c: AgentPathCheck, bytes: Int64, withReclaim: Bool = false) -> AgentItem {
+    var reclaimBytes: Int64? = nil
+    var sharedCloneBytes: Int64? = nil
+    if withReclaim && bytes >= 8_000_000 {
+        let est = measureReclaimEstimate(atPath: c.url.path)
+        reclaimBytes = est.reclaimBytes
+        sharedCloneBytes = est.sharedCloneBytes
+    }
     func en(_ zh: String?) -> String? {
         guard let zh else { return nil }
         return enText(zh) ?? zh
@@ -411,7 +430,8 @@ func agentItem(_ c: AgentPathCheck, bytes: Int64) -> AgentItem {
                          humanMayTrash: c.humanRefusal == nil,
                          refusal: c.refusal,
                          source: c.signature ? "signature" : "knowledge_base",
-                         whatSource: whatSource)
+                         whatSource: whatSource,
+                         reclaimBytes: reclaimBytes, sharedCloneBytes: sharedCloneBytes)
     }
     // 知识库不认识：解释「这是什么」用结构画像兜底，tier 与拒绝码保持不变（解耦 what 与 tier）。
     var isDirFlag: ObjCBool = false
@@ -429,7 +449,8 @@ func agentItem(_ c: AgentPathCheck, bytes: Int64) -> AgentItem {
                      humanMayTrash: c.humanRefusal == nil,
                      refusal: c.refusal,
                      source: "knowledge_base",
-                     whatSource: "inferred_profile")
+                     whatSource: "inferred_profile",
+                     reclaimBytes: reclaimBytes, sharedCloneBytes: sharedCloneBytes)
 }
 
 // MARK: - 状态目录
@@ -663,7 +684,7 @@ public func suggestedSubpathsForFailure(_ path: String, reason: String) -> [Stri
 /// 单个路径的完整画像（只读，不动任何文件）。
 public func agentExplain(path: String, index: VerdictIndex = .shared) async -> AgentItem {
     let c = agentPipeline(path, index: index)
-    return agentItem(c, bytes: await pathStat(c.url).bytes)
+    return agentItem(c, bytes: await pathStat(c.url).bytes, withReclaim: true)
 }
 
 /// 生成计划：不动任何文件，只写计划文件。humanOverride 对应 --i-am-human
@@ -682,7 +703,7 @@ public func agentPlan(paths: [String], humanOverride: Bool = false,
         if seenPaths.contains(c.url.path) { continue }
         seenPaths.insert(c.url.path)
         let bytes = await pathStat(c.url).bytes
-        let item = agentItem(c, bytes: bytes)
+        let item = agentItem(c, bytes: bytes, withReclaim: true)
         let allowed = c.refusal == nil || (humanOverride && c.humanRefusal == nil)
         if allowed {
             items.append(item)
@@ -701,6 +722,14 @@ public func agentPlan(paths: [String], humanOverride: Bool = false,
     // 汇总必须去嵌套：agent 给的列表可能套着（~/Library/Caches 与其子项），
     // 按条目相加会把同一份字节数两遍，用户看到的「将腾出」就虚高
     let total = contentsUnionSize(items.map { ($0.path, $0.bytes) })
+    // Non-overlapping reclaim estimate: drop items nested inside another planned item so nested bytes aren't double counted.
+    let sortedPaths = items.map { $0.path }.sorted { $0.count < $1.count }
+    var outerPaths: [String] = []
+    for p in sortedPaths where !outerPaths.contains(where: { p == $0 || p.hasPrefix($0 + "/") }) {
+        outerPaths.append(p)
+    }
+    let totalReclaim = items.filter { outerPaths.contains($0.path) }
+        .reduce(Int64(0)) { $0 + ($1.reclaimBytes ?? $1.bytes) }
     if total > agentPlanMaxBytes {
         throw AgentAPIError.planTooLarge(items: items.count, bytes: total)
     }
@@ -715,7 +744,8 @@ public func agentPlan(paths: [String], humanOverride: Bool = false,
     try JSONEncoder.agentAPI.encode(record)
         .write(to: dir.appendingPathComponent("\(id).json"))
     return AgentPlan(planId: id, createdAt: record.createdAt, expiresAt: record.expiresAt,
-                     items: items, refused: refused, totalBytes: total)
+                     items: items, refused: refused, totalBytes: total,
+                     estimatedReclaimBytes: totalReclaim)
 }
 
 /// 只执行此前生成的计划，对每一项重跑管线并核对 inode。计划过期或不存在是

@@ -947,7 +947,7 @@ enum MCPServer {
             lines.append("")
 
             if !o.breakdown.isEmpty {
-                lines.append("SPACE BREAKDOWN — WHAT THE BIG CHUNKS ACTUALLY ARE (non-overlapping children; what explains the content, tier/removability is separate):")
+                lines.append("SPACE BREAKDOWN — WHAT THE BIG CHUNKS ACTUALLY ARE (main size = REAL PHYSICAL BYTES FREED ON DELETE after emptying Trash, APFS clone-aware; non-overlapping; what explains content, tier is separate):")
                 let roots = o.breakdown.map { BreakdownRenderBox($0) }
                 var pool: [BreakdownRenderBox] = roots.filter { !$0.node.children.isEmpty }
                 var estCount = roots.count
@@ -970,31 +970,33 @@ enum MCPServer {
                     func gb2(_ v: Int64) -> String {
                         v >= 1_000_000_000 ? String(format: "%.2f GB", Double(v) / 1e9) : human(v)
                     }
-                    var line = "\(indent)\(gb2(n.bytes)) · \(n.path)"
+                    var line = "\(indent)\(gb2(n.reclaimBytes)) · \(n.path)"
+                    let grossNote = n.sharedCloneBytes >= 100_000_000
+                        ? " (gross \(gb2(n.bytes)), ~\(gb2(n.sharedCloneBytes)) clone-shared with other refs NOT freed by deleting)" : ""
                     // Collapse 1:1 wrapper chains that carry the same tier (e.g. logdir -> hcdn_log)
                     let redundantSingleKid = box.kids.flatMap { ks in
                         n.agentMayTrash && ks.count == 1 && ks[0].node.bytes * 10 >= n.bytes * 9
                             && ks[0].node.tier == n.tier ? ks : nil
                     }
                     if let boxKids = box.kids, !boxKids.isEmpty, redundantSingleKid == nil {
-                        line += " [\(n.category)]"
+                        line += " [\(n.category), reclaim subtotal\(grossNote)]"
                         lines.append(line)
                         for k in boxKids { renderBox(k, depth: depth + 1) }
-                        // Every expanded parent must close its budget as an explicit leaf row, so that
-                        // summing the non-expanded (leaf) rows always equals the root total exactly.
-                        let rem = max(0, n.bytes - n.childrenListedBytes)
-                        if rem > 0 {
+                        // Close the tree's RECLAIMABLE budget with an explicit leaf row so leaf sums match.
+                        let listedReclaim = boxKids.reduce(Int64(0)) { $0 + $1.node.reclaimBytes }
+                        let remReclaim = max(0, n.reclaimBytes - listedReclaim)
+                        if remReclaim > 0 {
                             let childIndent = String(repeating: "  ", count: depth + 2)
-                            var remLine = "\(childIndent)\(gb2(rem)) · \(n.path)/* [unlisted smaller items"
+                            var remLine = "\(childIndent)\(gb2(remReclaim)) · \(n.path)/* [unlisted smaller items, reclaimable"
                             if !n.remainingTopItems.isEmpty {
-                                let names = n.remainingTopItems.prefix(4).map { "\($0.name) (\(human($0.bytes)))" }.joined(separator: ", ")
-                                remLine += ", largest: \(names)"
+                                let names = n.remainingTopItems.prefix(4).map { "\($0.name) (\(human($0.bytes)) gross)" }.joined(separator: ", ")
+                                remLine += ", largest gross: \(names)"
                             }
                             remLine += "]"
                             lines.append(remLine)
                         }
                     } else {
-                        lines.append("\(line) — \(whatShort) \(tail)")
+                        lines.append("\(line)\(grossNote) — \(whatShort) \(tail)")
                     }
                 }
                 for r in roots { renderBox(r, depth: 0) }
@@ -1006,7 +1008,8 @@ enum MCPServer {
                     let preview = smallLocs.prefix(4).map { "\($0.name) (\(human($0.bytes)))" }.joined(separator: ", ")
                     lines.append("  \(String(format: "%.2f GB", Double(unlisted) / 1e9)) · \(smallLocs.count) smaller top-level locations below threshold — \(preview) [unlisted top-level]")
                 }
-                lines.append("Leaf-sum rule: every unexpanded line above (including the 'unlisted smaller items' and 'smaller top-level locations' rows) is disjoint; adding their sizes equals the measured user-data total exactly (all \(o.locations.count) locations are in structured locations[]).")
+                lines.append("Breakdown roots above cover gross \(human(rootsBytes)) across \(o.breakdown.count) top-level folders; remaining \(human(unlisted)) sits in \(o.locations.count - o.breakdown.count) smaller top-level locations (all listed in structured locations[]).")
+                lines.append("Size rule: every main number above is real reclaimable physical space on delete (gross shown in parentheses where clones share blocks); unlisted smaller-part rows close each expanded node in the same unit. The final smaller top-level row is a nominal-size approximation for tiny <\(human(o.breakdownSummary["root_min_bytes"] ?? 0)) folders.")
             } else if !o.locations.isEmpty {
                 lines.append("TOP USER-DATA LOCATIONS (full list in structured locations[]):")
                 for l in o.locations.prefix(20) {
@@ -1113,10 +1116,18 @@ enum MCPServer {
             text += "CLEANUP LIST ONLY — locations the knowledge base knows how to remove, "
                 + "NOT a whole-disk accounting (use disk_overview breakdown for where the big space goes).\n"
                 + "\(items.count) known locations found; agent may trash \(trashable.count) "
-                + "of them (\(human(total)) total, nested paths counted once). "
+                + "of them (\(human(total)) nominal total, nested paths counted once). "
                 + "Use plan_cleanup with chosen paths. Full structured list in items[]."
+            let measuredTrashable = trashable.filter { $0.reclaimBytes != nil }
+            let cloneWater = measuredTrashable.reduce(Int64(0)) { $0 + ($1.sharedCloneBytes ?? 0) }
+            if cloneWater > 100_000_000 {
+                text += "\nCLONE SHARING WARNING: among measured large items, ~\(human(cloneWater)) of listed size is clone-shared blocks still referenced elsewhere — deleting them frees far less than their nominal size. See per-item reclaim notes and item.reclaim_bytes."
+            }
             for it in items.prefix(60) {
                 text += "\n  \(human(it.bytes).padding(toLength: 10, withPad: " ", startingAt: 0))  [\(it.tier)\(it.agentMayTrash ? " / agent-trashable" : "")]  \(it.path)"
+                if let rb = it.reclaimBytes, it.bytes - rb > 100_000_000 {
+                    text += "  [NOTE: only ~\(human(rb)) actually freed on delete (\(human(it.bytes - rb)) shared clone blocks)]"
+                }
             }
             if items.count > 60 {
                 text += "\n  … and \(items.count - 60) more in structured items[]"
@@ -1133,7 +1144,13 @@ enum MCPServer {
                                 structured: ["error": "invalid_params"]), true)
             }
             let item = await agentExplain(path: path)
-            var text = "\(item.path) · \(human(item.bytes)) · tier \(item.tier)"
+            var text = "\(item.path) · nominal \(human(item.bytes)) · tier \(item.tier)"
+            if let rb = item.reclaimBytes {
+                text += "\nReal physical space freed on delete (after emptying Trash): ~\(human(rb)) (APFS clone-aware)"
+                if item.bytes - rb > 50_000_000 {
+                    text += " — \(human(item.bytes - rb)) of the nominal size is clone-shared blocks referenced by other files, which will NOT be freed on delete"
+                }
+            }
             if let n = item.name { text += "\nName: \(n)" }
             if let w = item.what { text += "\nWhat: \(w)" }
             if let ws = item.whatSource { text += " [what_source=\(ws)]" }
@@ -1156,8 +1173,12 @@ enum MCPServer {
                 let plan = try await agentPlan(paths: paths, humanOverride: userApproved)
                 var text = "Plan \(plan.planId) created — valid ~10 min"
                     + (userApproved ? " (user_approved=true)" : "") + ".\n"
-                text += "\(plan.items.count) item(s), \(human(plan.totalBytes)) to move to the Trash"
-                    + " — NOTE: space is NOT reclaimed by moving to Trash; it is only freed after the Trash is emptied."
+                text += "\(plan.items.count) item(s), \(human(plan.totalBytes)) nominal size to move to the Trash"
+                    + " — estimated real physical space freed after emptying Trash: ~\(human(plan.estimatedReclaimBytes)) (APFS clone-aware, non-overlapping)."
+                    + " NOTE: space is NOT reclaimed by moving to Trash; it is only freed after the Trash is emptied."
+                if plan.totalBytes - plan.estimatedReclaimBytes > 100_000_000 {
+                    text += " WARNING: ~\(human(plan.totalBytes - plan.estimatedReclaimBytes)) of the nominal size consists of clone-shared blocks that stay referenced by other files (e.g. running Chrome); do NOT tell the user deleting this plan will free \(human(plan.totalBytes))."
+                }
                 if !plan.refused.isEmpty {
                     text += "\n\(plan.refused.count) refused:\n"
                     text += plan.refused.map { item -> String in
