@@ -440,18 +440,14 @@ public enum AdviceScanner {
             installed += apps.filter { $0.hasSuffix(".app") }
                 .map { ($0 as NSString).deletingPathExtension.lowercased() }
         }
+        let appIndex = InstalledAppIndex(searchDirs: ["/Applications", (home as NSString).appendingPathComponent("Applications")])
         var out: [Candidate] = []
         for k in kids {
             let lower = k.lowercased()
             guard !lower.contains(".apple."), !lower.hasPrefix("com.") else { continue }
             let p = (support as NSString).appendingPathComponent(k)
             guard isDirectory(p) else { continue }
-            let key = lower.replacingOccurrences(of: " ", with: "")
-            let matched = installed.contains { app in
-                let a = app.replacingOccurrences(of: " ", with: "")
-                return a == key || a.contains(key) || key.contains(a)
-            }
-            guard !matched else { continue }
+            if Self.isAppDataMatchedByName(k, installedNames: installed, appIndex: appIndex) { continue }
             out.append(Candidate(
                 path: p, name: k, kind: "orphan_app_data", regenerable: false, restore: nil,
                 whyHint: "No installed application matches this folder name, so it is probably "
@@ -461,6 +457,18 @@ public enum AdviceScanner {
                 useContainerDate: false, lastUsed: nil, version: nil, groupKey: nil))
         }
         return out
+    }
+
+    /// 纯函数判定 Application Support 目录是否仍属于某个已安装 App（供 orphanAppData 与 SelfTest 共用）。
+    public static func isAppDataMatchedByName(_ folder: String, installedNames: [String],
+                                              appIndex: InstalledAppIndex) -> Bool {
+        let lower = folder.lowercased()
+        let key = lower.replacingOccurrences(of: " ", with: "")
+        let fileMatched = installedNames.contains { app in
+            let a = app.replacingOccurrences(of: " ", with: "")
+            return !key.isEmpty && (a == key || a.contains(key) || key.contains(a))
+        }
+        return fileMatched || appIndex.matchFolder(folder) != nil
     }
 
     /// 下载/桌面/文稿里的大文件。安装包单独算，这里只报「一看就是素材或成品」的那些。

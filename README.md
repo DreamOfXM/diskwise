@@ -114,7 +114,10 @@ removal path moves items to the Trash, every operation is undoable, and risky lo
 never touchable. **MCP is only available in the Homebrew / direct-download build** — the Mac App Store
 build ships no CLI and its sandbox prevents whole-disk scanning.
 
-The 14 tools cover whole-disk accounting (`disk_overview`), cleanup candidates (`scan_disk`), project
+The 14 tools cover whole-disk accounting (`disk_overview` — closed accounting plus a non-overlapping
+`breakdown` tree that explains *what* the big chunks actually are before listing what can be deleted, with
+`what` decoupled from `tier` and labeled `knowledge_base` vs `inferred_profile` via `what_source`), cleanup
+candidates (`scan_disk`), project
 regenerable assets (`scan_project_assets`), unused apps and leftovers (`scan_unused`), and arbitrary-path
 drill-down (`scan_path` — any folder's top subfolders, largest files, and new-vs-modified growth by birth
 date vs mtime). When macOS blocks directories (e.g. without Full Disk Access), scans say so up front and

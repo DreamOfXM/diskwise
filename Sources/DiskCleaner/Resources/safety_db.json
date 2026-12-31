@@ -982,6 +982,24 @@
       "path": "~/Library/Caches/*-updater",
       "level": "safe",
       "grp": "general"
+    },
+    {
+      "name": "Chrome 签名克隆临时副本",
+      "what": "macOS 为 Chrome 代码签名校验生成的临时克隆副本（code_sign_clone），在 /var/folders 的 X 目录下反复堆积",
+      "whatif": "不影响 Chrome 程序本体、书签、密码、扩展或浏览记录；系统需要时会重新生成",
+      "rec": "由系统自动重新生成，无需手动恢复（移入废纸篓后需清空废纸篓才释放空间）",
+      "path": "/var/folders/*/*/X/com.google.Chrome.code_sign_clone",
+      "level": "safe",
+      "grp": "general"
+    },
+    {
+      "name": "爱奇艺播放与CDN日志",
+      "what": "爱奇艺客户端在视频播放与 P2P/CDN 分发过程中写下的运行日志（logdir/hcdn_log），单个日志文件可达数百 MB",
+      "whatif": "不影响爱奇艺已下载的视频、观看记录、收藏或账号登录状态；删除后客户端会写入新的日志",
+      "rec": "客户端下次运行时自动生成新的日志文件，无需手动恢复",
+      "path": "~/Library/Containers/com.iqiyi.player/Data/Documents/logdir",
+      "level": "safe",
+      "grp": "general"
     }
   ]
 }

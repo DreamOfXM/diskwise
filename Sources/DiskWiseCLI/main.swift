@@ -161,10 +161,19 @@ func printOverview(_ o: WholeDiskOverview) {
     print("WHERE THE SPACE GOES (ALL of it, with delete permission):")
     for b in o.buckets {
         let pct = used > 0 ? Int(Double(b.bytes) / Double(used) * 100) : 0
-        let yesNo = b.removable ? "HAS REMOVABLE PARTS — see scan" : "SYSTEM — never delete"
+        let yesNo = b.removable ? "MIXED USER DATA — see breakdown below" : "SYSTEM — never delete"
         print("  \(human(b.bytes))  \(pct)%  [\(yesNo)]  \(b.name)")
     }
     print("")
+    if !o.breakdown.isEmpty {
+        print("SPACE BREAKDOWN TOP ROOTS (what the big folders are; full tree in MCP disk_overview breakdown[]):")
+        for n in o.breakdown.prefix(15) {
+            let w = n.what.count > 110 ? String(n.what.prefix(110)) + "…" : n.what
+            print("  \(human(n.bytes)) · \(n.path) [\(n.category)]")
+            print("      \(w)")
+        }
+        print("")
+    }
     print("BIGGEST USER-DATA FOLDERS (SIZE / LOCATION / WHAT IT IS):")
     for l in o.locations {
         let s = human(l.bytes)

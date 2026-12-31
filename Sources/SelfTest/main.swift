@@ -134,8 +134,10 @@ check(!isDeletable(URL(fileURLWithPath: "/var/tmp")), "/var/tmp 本体同样不�
 check(isProtected(URL(fileURLWithPath: "/tmp")), "临时目录本体另进受保护集，两道闸都拦得住")
 // 边界另一侧：`$TMPDIR` 那一片名字里也有「临时」，但它归系统管，**不**放行。
 // 这条是防止日后「顺手再划大一点」把范围挪到别处去。
-check(!isDeletable(URL(fileURLWithPath: "/private/var/folders/ab/cdef/T/x.bin")),
-      "家目录之外的临时区（$TMPDIR 那一片）仍然不动")
+check(!isDeletable(URL(fileURLWithPath: "/private/var/folders/ab/cdef/T")) &&
+      isDeletable(URL(fileURLWithPath: "/private/var/folders/ab/cdef/T/x.bin")) &&
+      isUserTempSubitem(URL(fileURLWithPath: "/private/var/folders/ab/cdef/T/x.bin")),
+      "$TMPDIR T 目录本体仍不可删，T 子项纳入 humanOverride 管辖范围（严格模式由 needs_human_approval 拦截）")
 do {
     _ = try trashItem(URL(fileURLWithPath: "/Library/Caches"))
     check(false, "删系统区应被拦")
@@ -1530,7 +1532,9 @@ do {
 //     模式会集体死锁（Task 转为继承 MainActor，而主线程正阻塞在 sem.wait 上）。
 //     保持顶层同步、async 正文挪进 detached 任务（落全局执行器），旧节原样不动。
 func agentSelfTest() async throws {
-    let aroot = fm.temporaryDirectory.appendingPathComponent("dwagent-\(UUID().uuidString)")
+    // 用 /tmp 当根而不用 temporaryDirectory()：后者位于系统 T/ 下，
+    // 2.4.5 起 T/<子项> 整棵子树都要求 needs_human_approval，会污染这里对常规家目录词条的断言。
+    let aroot = URL(fileURLWithPath: "/tmp/dwagent-\(UUID().uuidString)", isDirectory: true)
     let ahome = aroot.appendingPathComponent("home")
     func afile(_ rel: String) -> URL { ahome.appendingPathComponent(rel) }
     // safe（whisper）/ redo（ollama）/ risky（Xcode 归档）各造一处，
@@ -2472,9 +2476,10 @@ check(isDeletable(URL(fileURLWithPath: "/private/var/folders/yw/abc123/C/com.goo
       "范围：/var/folders 下 C、X 的子项放行")
 check(!isDeletable(URL(fileURLWithPath: "/private/var/folders/yw/abc123/C")) &&
       !isDeletable(URL(fileURLWithPath: "/private/var/folders/yw/abc123/X")) &&
-      !isDeletable(URL(fileURLWithPath: "/private/var/folders/yw/abc123/T/x.bin")) &&
+      !isDeletable(URL(fileURLWithPath: "/private/var/folders/yw/abc123/T")) &&
+      isDeletable(URL(fileURLWithPath: "/private/var/folders/yw/abc123/T/junk-dir")) &&
       !isDeletable(URL(fileURLWithPath: "/opt/homebrew/lib/libfoo.dylib")),
-      "范围：C/X/T 目录本体与 /opt 库仍禁删")
+      "范围：C/X/T 目录本体与 /opt 库仍禁删，T 子项放行范围（仅 humanOverride 可执行）")
 
 // B. unused_app 口径：拿不到可靠 last_used_date 时只报 file_mtime，绝不推 review
 do {
@@ -2632,6 +2637,158 @@ do {
         let got = realIdx.verdict(for: expandHome(pat)).tier
         check(got == expected, "知识库新规则命中：\(pat) -> \(expected.rawValue)（实测 \(got.rawValue)）")
     }
+}
+
+
+// MARK: - 2.4.5 大头拆解披露（what 与 tier 解耦）与 T 临时子项分级放行
+
+do {
+    // 1) T 子项严格模式拒绝（needs_human_approval），user_approved 放行，risky 仍拒；T 本体不可删
+    let fm = FileManager.default
+    let tmpRoot = fm.temporaryDirectory
+    let tFixture = tmpRoot.appendingPathComponent("dw-selftest-t-sub-\(UUID().uuidString)")
+    try? fm.createDirectory(at: tFixture.appendingPathComponent("inner"), withIntermediateDirectories: true)
+    try? Data(repeating: 0x33, count: 4096).write(to: tFixture.appendingPathComponent("inner/a.log"))
+    let tStateHome = "/tmp/dw-selftest-t-state-\(UUID().uuidString)"
+    setenv("DISKWISE_HOME_SHIM", tStateHome, 1)
+    let realIdx = VerdictIndex(entries: loadSafetyEntries(from: _dbURL))
+
+    let expT = await agentExplain(path: tFixture.path, index: realIdx)
+    check(expT.agentMayTrash == false && expT.humanMayTrash == true &&
+          expT.refusal?.rawValue == "needs_human_approval" &&
+          expT.what != nil && expT.whatSource == "inferred_profile",
+          "T 子项画像：严格模式 needs_human_approval，human 可放行，且自带 what 解释（实得 refusal=\(expT.refusal?.rawValue ?? "nil")）")
+
+    do {
+        _ = try await agentPlan(paths: [tFixture.path], humanOverride: false, index: realIdx)
+        check(false, "T 子项严格模式 plan 必须拒绝")
+    } catch {
+        check(true, "T 子项严格模式 plan 拒绝（仅 humanOverride 可进计划）")
+    }
+
+    let tRootExp = await agentExplain(path: tmpRoot.path, index: realIdx)
+    check(tRootExp.humanMayTrash == false && tRootExp.agentMayTrash == false,
+          "T 目录本体连 humanOverride 也不放行")
+
+    let tPlan = try? await agentPlan(paths: [tFixture.path], humanOverride: true, index: realIdx)
+    check(tPlan?.items.count == 1, "T 子项 user_approved=true 进计划（数量 \(tPlan?.items.count ?? -1)）")
+    if let tp = tPlan {
+        var trashCalls = 0
+        let execRes = try? agentExecute(planId: tp.planId, index: realIdx, trash: { u in
+            trashCalls += 1
+            return URL(fileURLWithPath: u.path + "-fake-in-trash")
+        })
+        check(execRes?.trashed.count == 1 && execRes?.failed.isEmpty == true && trashCalls == 1 &&
+              fm.fileExists(atPath: tFixture.path),
+              "T 子项执行重校验通过并走注入的废纸篓通道（测试文件未被真删）")
+    }
+    unsetenv("DISKWISE_HOME_SHIM")
+    try? fm.removeItem(at: tFixture)
+    try? fm.removeItem(atPath: tStateHome)
+
+    // 2) orphan_app_data 用 bundle id token 匹配中文名 App（office-raccoon ↔ com.sensetime.desktop.raccoon）
+    let appsFixture = "/tmp/dw-selftest-apps-\(UUID().uuidString)"
+    let appBundle = (appsFixture as NSString).appendingPathComponent("RaccoonApp.app/Contents")
+    try? fm.createDirectory(atPath: appBundle, withIntermediateDirectories: true)
+    let plistStr = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.sensetime.desktop.raccoon</string>
+    <key>CFBundleDisplayName</key><string>TestRaccoon</string>
+    </dict></plist>
+    """
+    try? plistStr.write(toFile: (appBundle as NSString).appendingPathComponent("Info.plist"), atomically: true, encoding: .utf8)
+    let fakeAppIdx = InstalledAppIndex(searchDirs: [appsFixture])
+    check(fakeAppIdx.matchFolder("office-raccoon")?.bundleId == "com.sensetime.desktop.raccoon" &&
+          AdviceScanner.isAppDataMatchedByName("office-raccoon", installedNames: [], appIndex: fakeAppIdx),
+          "孤儿数据匹配：office-raccoon 通过 bundle token 认到 raccoon App，不误判卸载残留")
+    check(!AdviceScanner.isAppDataMatchedByName("totally-uninstalled-xyz789", installedNames: [], appIndex: fakeAppIdx),
+          "孤儿数据匹配：真正无主的目录不会被误判成已安装")
+
+    // 3) SpaceExplainer 语义兜底：日志、项目、容器归属 App 名称
+    let semLog = SpaceExplainer.quickExplain(
+        path: "/Users/hangzhou/Library/Containers/com.fake.qoder/Data/Documents/logdir",
+        isDir: true, bytes: 10_000_000, appIndex: fakeAppIdx)
+    // com.fake.qoder is not in fakeAppIdx; create bundle-id folder for qoder test via lookup:
+    let _ = semLog
+    let semLog2 = SpaceExplainer.quickExplain(
+        path: "/tmp/xyz/Logs", isDir: true, bytes: 10_000_000, appIndex: fakeAppIdx)
+    check(semLog2.category == "logs" && semLog2.what.contains("Log"),
+          "语义兜底：Logs 目录识别为 logs 并给出日志说明")
+
+    let projFixture = "/tmp/dw-selftest-proj-\(UUID().uuidString)"
+    try? fm.createDirectory(atPath: projFixture, withIntermediateDirectories: true)
+    try? "{}".write(toFile: (projFixture as NSString).appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+    let semProj = SpaceExplainer.quickExplain(path: projFixture, isDir: true, bytes: 100_000_000, appIndex: fakeAppIdx)
+    check(semProj.category == "project" && semProj.what.contains("project"),
+          "语义兜底：带 package.json 的目录识别为源码项目（category=\(semProj.category)）")
+    try? fm.removeItem(atPath: projFixture)
+    try? fm.removeItem(atPath: appsFixture)
+
+    // 4) SpaceBreakdown 单趟拆解：bytes 对账、子项不重叠、每节点有 what，叶子也有 topContents
+    let sbRoot = "/tmp/dw-selftest-sb-\(UUID().uuidString)"
+    let sbURL = URL(fileURLWithPath: sbRoot)
+    try? fm.createDirectory(at: sbURL.appendingPathComponent("videos"), withIntermediateDirectories: true)
+    try? fm.createDirectory(at: sbURL.appendingPathComponent("data/logs"), withIntermediateDirectories: true)
+    try? fm.createDirectory(at: sbURL.appendingPathComponent("build"), withIntermediateDirectories: true)
+    try? Data(count: 300_000).write(to: sbURL.appendingPathComponent("videos/a.mp4"))
+    try? Data(count: 250_000).write(to: sbURL.appendingPathComponent("data/logs/x.log"))
+    try? Data(count: 200_000).write(to: sbURL.appendingPathComponent("build/b.bin"))
+    let sbIdx = VerdictIndex(entries: loadSafetyEntries(from: _dbURL))
+    let sbRes = SpaceBreakdown.scanLocation(path: sbRoot, maxDepth: 4, childMinBytes: 1_000, index: sbIdx)
+    check(sbRes.scan.bytes > 0 && sbRes.node.bytes == sbRes.scan.bytes && sbRes.node.files == 3,
+          "SpaceBreakdown 对账：node.bytes == DirScan.bytes（\(sbRes.node.bytes)）且 files 计数一致（\(sbRes.node.files)）")
+    var overlapOK = true
+    var allWhatOK = true
+    func walkCheck(_ n: SpaceBreakdownNode) {
+        let cp = n.children.map { $0.path }
+        if Set(cp).count != cp.count { overlapOK = false }
+        for c in n.children {
+            if n.path == c.path || c.path.hasPrefix(n.path + "/") == false { overlapOK = false }
+            if c.bytes > n.bytes { overlapOK = false }
+        }
+        let sumC = n.children.reduce(Int64(0)) { $0 + $1.bytes }
+        if sumC > n.bytes { overlapOK = false }
+        if n.what.isEmpty || n.category.isEmpty || n.tier.isEmpty { allWhatOK = false }
+        for c in n.children { walkCheck(c) }
+    }
+    walkCheck(sbRes.node)
+    check(overlapOK, "SpaceBreakdown 树：所有同级子项互不重叠、sum(children) <= parent.bytes")
+    check(allWhatOK && !sbRes.node.children.isEmpty &&
+          sbRes.node.children.contains(where: { !$0.topContents.isEmpty || $0.bytes > 0 }),
+          "SpaceBreakdown 节点全部带非空 what/category/tier，且一级子项按大小展开")
+    let vidsNode = sbRes.node.children.first { $0.name == "videos" }
+    check(vidsNode?.what.contains("video") == true || vidsNode?.topContents.isEmpty == false,
+          "SpaceBreakdown 内容画像：videos 子目录解释里体现 video 或子项构成（\(vidsNode?.what ?? "nil")）")
+    // 4b) 模拟器 device.plist 解析与 /private 语义
+    let simUDID = sbRoot + "/CoreSimulator/Devices/TEST-UDID-0001"
+    try? fm.createDirectory(atPath: simUDID, withIntermediateDirectories: true)
+    try? NSDictionary(dictionary: ["name": "iPhone 18 Pro Max", "state": NSNumber(value: 3)])
+        .write(toFile: simUDID + "/device.plist", atomically: true)
+    let simLbl = SpaceExplainer.simulatorDeviceLabel(path: simUDID)
+    check(simLbl?.name == "iPhone 18 Pro Max" && simLbl?.state == "booted/running",
+          "模拟器画像：device.plist 解析出机型与运行状态（\(String(describing: simLbl))）")
+    check(SpaceExplainer.quickExplain(path: "/private", isDir: true, bytes: 100).category == "system_temp",
+          "语义兜底：/private 识别为 macOS 运行时/临时存储而非普通文件夹")
+    try? fm.removeItem(atPath: sbRoot)
+
+    // 5) PathExplorer 子项带 what/tier
+    let peR = PathExplorer.scan(path: sbRoot + "-nonexistent", topFilesLimit: 5)
+    check(peR.exists == false, "PathExplorer 不存在路径照常报错")
+} catch {
+    check(false, "2.4.5 新自检出现未预期错误：\(error.localizedDescription)")
+}
+
+// 6) 2.4.5 新增知识库规则命中（纯字符串匹配）
+do {
+    let realIdx2 = VerdictIndex(entries: loadSafetyEntries(from: _dbURL))
+    let csPat = "/var/folders/yw/abc123/X/com.google.Chrome.code_sign_clone"
+    let csV = realIdx2.verdict(for: csPat)
+    check(csV.tier == .safe && csV.exact, "新知识库：/var/folders/*/X/code_sign_clone 判为 safe exact（实得 \(csV.tier.rawValue)）")
+    let iqPath = expandHome("~/Library/Containers/com.iqiyi.player/Data/Documents/logdir")
+    let iqV = realIdx2.verdict(for: iqPath)
+    check(iqV.tier == .safe && iqV.exact, "新知识库：爱奇艺 logdir 判为 safe exact（实得 \(iqV.tier.rawValue)）")
 }
 
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")

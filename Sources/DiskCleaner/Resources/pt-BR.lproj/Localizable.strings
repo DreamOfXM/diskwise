@@ -1333,3 +1333,15 @@
 "系统 SwiftUI 拖拽图片产生的临时缓存" = "Cache temporário criado ao arrastar imagens com SwiftUI do sistema";
 "系统自动重建" = "Reconstruído automaticamente pelo sistema";
 "若更新尚未安装完成，需重新下载安装包；已安装版本不受影响" = "Se uma atualização ainda não terminou de instalar, será preciso baixar o instalador de novo; versões já instaladas não são afetadas";
+
+// 2.4.5 additions
+"Chrome 签名克隆临时副本" = "Cópias temporárias de assinatura do Chrome";
+"macOS 为 Chrome 代码签名校验生成的临时克隆副本（code_sign_clone），在 /var/folders 的 X 目录下反复堆积" = "Clones temporários do Chrome.app criados pelo macOS para verificação de assinatura de código (code_sign_clone); acumulam-se repetidamente nas pastas X de /var/folders";
+"不影响 Chrome 程序本体、书签、密码、扩展或浏览记录；系统需要时会重新生成" = "Não afeta o Chrome em si, favoritos, senhas, extensões ou histórico de navegação; o macOS recria o que precisar";
+"由系统自动重新生成，无需手动恢复（移入废纸篓后需清空废纸篓才释放空间）" = "Recriado automaticamente pelo macOS quando necessário; esvazie a Lixeira para liberar espaço de verdade";
+"爱奇艺播放与CDN日志" = "Logs de reprodução e CDN do iQiyi";
+"爱奇艺客户端在视频播放与 P2P/CDN 分发过程中写下的运行日志（logdir/hcdn_log），单个日志文件可达数百 MB" = "Logs de execução gravados pelo cliente iQiyi durante reprodução de vídeo e distribuição P2P/CDN (logdir/hcdn_log); arquivos individuais podem passar de centenas de MB";
+"不影响爱奇艺已下载的视频、观看记录、收藏或账号登录状态；删除后客户端会写入新的日志" = "Não afeta vídeos baixados, histórico de exibição, favoritos nem login da conta no iQiyi; novos logs são gravados na próxima execução";
+"客户端下次运行时自动生成新的日志文件，无需手动恢复" = "O cliente cria novos arquivos de log automaticamente na próxima abertura; nenhuma restauração manual necessária";
+
+// 2.4.5 additions

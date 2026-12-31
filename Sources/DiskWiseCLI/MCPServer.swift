@@ -113,14 +113,25 @@ struct WholeDiskOverview: Encodable {
     let locations: [WholeDiskLocation]
     /// 闭合账：每块都有归属，总和 == used_physical
     let buckets: [WholeDiskBucket]
+    /// 用户数据大头的不重叠拆解树：每个节点带「是什么（what）」与独立的可删性评级（tier）。
+    let breakdown: [SpaceBreakdownNode]
+    let breakdownSummary: [String: Int64]
     /// 权限读不到的目录 + 授权入口。不是「盘上有黑洞」，是「去哪把这段量回来」。
     let access: AccessStatus
     let notes: [String]
 
     enum CodingKeys: String, CodingKey {
-        case scope, volume, coverage, locations, buckets, access, notes
+        case scope, volume, coverage, locations, buckets, access, notes, breakdown
         case apfsVolumes = "apfs_volumes"
+        case breakdownSummary = "breakdown_summary"
     }
+}
+
+/// 文本树贪心展开用的包装：优先把空间最大的折叠分支展开，让有限行数都落在真正的大头上。
+private final class BreakdownRenderBox {
+    let node: SpaceBreakdownNode
+    var kids: [BreakdownRenderBox]?
+    init(_ node: SpaceBreakdownNode) { self.node = node }
 }
 
 enum MCPServer {
@@ -280,16 +291,21 @@ enum MCPServer {
         ]
         return [
             tool("disk_overview",
-                 "WHERE SPACE GOES: measure the whole volume's top-level locations (home folders, "
-                 + "system roots) and report how much was measured vs not, plus the APFS volume split "
-                 + "(data / sealed system / VM / boot). Read-only, touches nothing. This is the right "
-                 + "tool for 'why is my disk full'. For 'what can I delete' use scan_disk instead. "
-                 + "If permission-blocked directories are hit during scanning, it requests access "
-                 + "(opens Full Disk Access settings) AND lists the exact unscanned paths in access.unreadable_paths. "
-                 + "For arbitrary folder drill-down, largest files or recent growth, use scan_path.",
+                 "WHERE SPACE GOES (disclosure-first): measure the whole volume and return a closed "
+                 + "accounting PLUS a non-overlapping breakdown tree (breakdown[]) of the big user-data "
+                 + "folders. Every node tells WHAT it is and who created it (what, origin, category, "
+                 + "file-type mix and largest contents) SEPARATELY from removal cost (tier, agent_may_trash). "
+                 + "Always present the big breakdown items to the user so they can judge what is no longer "
+                 + "needed — do NOT substitute scan_disk's cache list for the 100s-of-GB user-data picture. "
+                 + "Also reports APFS volume split and unreadable paths (auto-requests Full Disk Access). "
+                 + "Drill further with scan_path, or call scan_disk for the cache whitelist only.",
                  props: [
                      "request_access": reqAccessProp,
                      "force_request_access": forceAccessProp,
+                     "include_breakdown": ["type": "boolean", "description": "Default true. Set false for a faster totals-only overview without drilling into big subfolders."] as [String: Any],
+                     "breakdown_min_bytes": ["type": "integer", "description": "Minimum physical bytes for a top-level folder to be included in breakdown (default 500000000 = 500 MB)."] as [String: Any],
+                     "drill_min_bytes": ["type": "integer", "description": "Minimum physical bytes for a child branch to be expanded into breakdown children (default 600000000 = 600 MB; smaller ones still appear in parent top_contents)."] as [String: Any],
+                     "breakdown_depth": ["type": "integer", "description": "Max breakdown tree depth below each top-level location (default 4, max 5)."] as [String: Any],
                  ], required: []),
             tool("scan_path",
                  "SCAN ANY PATH (read-only, works outside the cleanup whitelist): measure ANY file or folder "
@@ -389,8 +405,9 @@ enum MCPServer {
                      "user_approved": ["type": "boolean", "description":
                          "Default false (agent-safe strict mode). Set true ONLY after the user explicitly "
                          + "confirmed THIS cleanup in conversation. Equivalent to --i-am-human: allows "
-                         + "unknown_to_knowledge_base and sub-paths of known locations; still refuses "
-                         + "risky/may_lose_data, protected paths, symlinks and out-of-scope system dirs."] as [String: Any],
+                         + "unknown_to_knowledge_base and sub-paths of known locations, and $TMPDIR "
+                         + "(/var/folders/.../T/) sub-items (refused with needs_human_approval in strict mode); "
+                         + "still refuses risky/may_lose_data, protected roots (including T itself), symlinks and system dirs."] as [String: Any],
                  ],
                  required: ["paths"]),
             tool("execute_cleanup",
@@ -444,7 +461,11 @@ enum MCPServer {
     /// 并发只开 6 路——跟 Core 的 dirLevel 一样，多了会跟主流程抢线程；
     /// 而且这里每个目标都是一整棵子树，并发太高只会把磁盘 IO 打满。
     static func wholeDiskOverview(requestAccess: Bool = true,
-                                  forceRequestAccess: Bool = false) async -> WholeDiskOverview {
+                                  forceRequestAccess: Bool = false,
+                                  includeBreakdown: Bool = true,
+                                  breakdownMinBytes: Int64 = 500_000_000,
+                                  drillMinBytes: Int64 = 600_000_000,
+                                  breakdownDepth: Int = 4) async -> WholeDiskOverview {
         let scope = ScanScope.effective
         let home = homePath()
         var targets: [(name: String, path: String)] = []
@@ -478,23 +499,31 @@ enum MCPServer {
             }
         }
 
+        // 预热 App 索引（后面 6 路并发遍历都会查它）
+        _ = InstalledAppIndex.shared
         var reports: [(name: String, path: String, scan: DirScan)] = []
+        var breakdownNodesByPath: [String: SpaceBreakdownNode] = [:]
         var i = 0
         while i < targets.count {
             let wave = Array(targets[i..<min(i + 6, targets.count)])
             i += wave.count
-            let batch = await withTaskGroup(of: (String, String, DirScan).self) { group in
+            let batch = await withTaskGroup(of: (String, String, SpaceBreakdownLocationResult).self) { group in
                 for t in wave {
                     group.addTask {
-                        let s = await dirSizeReport(URL(fileURLWithPath: t.path))
-                        return (t.name, t.path, s)
+                        let r = SpaceBreakdown.scanLocation(
+                            path: t.path, maxDepth: includeBreakdown ? breakdownDepth : 0,
+                            childMinBytes: drillMinBytes)
+                        return (t.name, t.path, r)
                     }
                 }
-                var out: [(String, String, DirScan)] = []
+                var out: [(String, String, SpaceBreakdownLocationResult)] = []
                 for await r in group { out.append(r) }
                 return out
             }
-            reports.append(contentsOf: batch)
+            for b in batch {
+                reports.append((b.0, b.1, b.2.scan))
+                breakdownNodesByPath[b.1] = b.2.node
+            }
         }
         let now = Date()
         let locations = reports.map { r -> WholeDiskLocation in
@@ -544,7 +573,7 @@ enum MCPServer {
             let dataInternal = max(0, s.dataVolume - covered)
             buckets.append(WholeDiskBucket(
                 name: "User data (scanned)", bytes: covered, kind: "user_data", removable: true,
-                explanation: "Files under home folders and shared roots, including some system-owned folders such as /Applications and /private. Only the removable subset listed by scan_disk may be deleted; do NOT delete this whole bucket — drill into scan_disk for the safe list. Top sizes are in locations[]."))
+                explanation: "Files under home folders and shared roots, including some system-owned folders such as /Applications and /private. Do NOT delete this whole bucket. Present the non-overlapping breakdown[] big items to the user with their 'what' explanation so they can judge what they no longer need; scan_disk is only the small cache-whitelist subset."))
             buckets.append(WholeDiskBucket(
                 name: "Data volume internals", bytes: dataInternal, kind: "apfs_internal", removable: false,
                 explanation: "Physical blocks on the data volume that no directory scan could name. Two very different things land here: (a) clones, sparse files, snapshot-held blocks and filesystem metadata, which really are undeletable; and (b) any system cache the scan could not read without root — most often /System/Volumes/Data/.Spotlight-V100, seen at 47 GB on one machine where the normal size is 2-5 GB. If this bucket is unusually large, check the caches with `sudo du -shx /System/Volumes/Data/.Spotlight-V100` BEFORE concluding it is all system structure: that single index was the largest reclaimable item on the whole disk."))
@@ -568,17 +597,22 @@ enum MCPServer {
             // 拿不到分卷账：仍不黑洞，整块归到一块有名字的桶里
             buckets.append(WholeDiskBucket(
                 name: "User data (scanned)", bytes: covered, kind: "user_data", removable: true,
-                explanation: "Files under home folders and shared roots. The removable subset is listed by scan_disk."))
+                explanation: "Files under home folders and shared roots. Present breakdown[] to the user to explain what the big folders are; scan_disk is only the cache-whitelist subset."))
             buckets.append(WholeDiskBucket(
                 name: "Outside scan scope", bytes: max(0, usedPhysical - covered),
                 kind: "system_volume", removable: false,
                 explanation: "System volumes and on-disk structures outside the scan roots; APFS per-volume split unavailable on this machine."))
         }
 
+        let breakdownRoots: [SpaceBreakdownNode] = includeBreakdown
+            ? locations.compactMap { breakdownNodesByPath[$0.path] }.filter { $0.bytes >= breakdownMinBytes }.sorted { $0.bytes > $1.bytes }
+            : []
+        let breakdownRootsBytes = breakdownRoots.reduce(Int64(0)) { $0 + $1.bytes }
         var notes: [String] = [
             "CLOSED ACCOUNTING: buckets[] sum to used_physical — every byte of used space has a named bucket. coverage splits the total into measured_user_data (walked by the scanner) and system_side (volumes, VM and unnamed blocks); system_side is NOT a hole, it is the floor.",
             "Buckets with removable=false are system or filesystem structures: they are reported so you can see why the disk is full, but this tool will never delete them.",
-            "To see WHAT CAN BE DELETED, call scan_disk — it lists only cleanup locations the knowledge base knows about.",
+            "DISCLOSURE FIRST: breakdown[] explains WHAT the big user-data chunks are (origin, contents, plain-English what) with tier/agent_may_trash kept separate. When the user asks 'what is taking up my disk', show breakdown big items and let the user decide what they no longer need — do NOT reduce the answer to scan_disk's cache whitelist.",
+            "To see ONLY known cleanup caches, call scan_disk — it is a subset, not a whole-disk breakdown.",
             "IMPORTANT: scan_disk misses regenerable assets INSIDE projects (model weights, node_modules, .venv, build outputs) — often the biggest removable space on a dev machine. ALWAYS also call scan_project_assets for a complete cleanup picture; it deduplicates hard-linked model blocks and reports staleness.",
         ]
         let fdaPaths = Array(Set(reports.flatMap { $0.scan.needFullDiskAccess })).sorted()
@@ -605,8 +639,16 @@ enum MCPServer {
             "used_physical": usedPhysical,
             "accounted": accounted,
         ]
+        let breakdownSummary: [String: Int64] = [
+            "roots_count": Int64(breakdownRoots.count),
+            "roots_bytes": breakdownRootsBytes,
+            "root_min_bytes": breakdownMinBytes,
+            "drill_min_bytes": drillMinBytes,
+            "measured_user_data": covered,
+        ]
         return WholeDiskOverview(scope: scope.rawValue, volume: volume, apfsVolumes: apfs,
                                  coverage: coverage, locations: locations, buckets: buckets,
+                                 breakdown: breakdownRoots, breakdownSummary: breakdownSummary,
                                  access: access, notes: notes)
     }
 
@@ -851,44 +893,84 @@ enum MCPServer {
             ]), !opened)
 
         case "disk_overview":
+            let breakdownMinB = (arguments["breakdown_min_bytes"] as? NSNumber)?.int64Value ?? 500_000_000
+            let drillMinB = (arguments["drill_min_bytes"] as? NSNumber)?.int64Value ?? 600_000_000
+            let bdDepth = (arguments["breakdown_depth"] as? NSNumber)?.intValue ?? 4
             let o = await wholeDiskOverview(
                 requestAccess: argBool(arguments, "request_access", default: true),
-                forceRequestAccess: argBool(arguments, "force_request_access", default: false))
+                forceRequestAccess: argBool(arguments, "force_request_access", default: false),
+                includeBreakdown: argBool(arguments, "include_breakdown", default: true),
+                breakdownMinBytes: max(0, breakdownMinB),
+                drillMinBytes: max(0, drillMinB),
+                breakdownDepth: max(0, min(5, bdDepth)))
             let cov = o.coverage
             let used: Int64 = cov["used_physical"] ?? 0
             let accounted: Int64 = cov["accounted"] ?? 0
             var lines: [String] = accessWarningLines(o.access)
             lines.append("Whole-disk accounting (scope \(o.scope)): \(human(used)) physically used. "
-                + "Every measured byte is accounted for in \(o.buckets.count) buckets below "
-                + "(sum = \(human(accounted)); user-data sizes are lower bounds if access.partial is true).")
+                + "All measured bytes accounted for in \(o.buckets.count) buckets (sum = \(human(accounted)); "
+                + "user-data sizes are lower bounds if access.partial is true).")
             lines.append("")
-            lines.append("WHERE THE SPACE GOES (ALL of it, with delete permission):")
+            lines.append("WHERE THE SPACE GOES (closed accounting):")
             for b in o.buckets {
                 let pct: Int = used > 0 ? Int((Double(b.bytes) / Double(used)) * 100.0) : 0
-                let yesNo = b.removable ? "HAS REMOVABLE PARTS — see scan_disk" : "SYSTEM — never delete"
+                let yesNo = b.removable ? "MIXED USER DATA — broken down below, NOT all junk" : "SYSTEM — never delete"
                 lines.append("  \(human(b.bytes))  \(pct)%  [\(yesNo)]  \(b.name)")
             }
             lines.append("")
-            if !o.locations.isEmpty {
-                lines.append("BIGGEST USER-DATA FOLDERS (drill into the scanned bucket):")
-                for l in o.locations.prefix(14) {
-                    var flags: [String] = []
-                    if l.unreadable { flags.append("partially unreadable") }
-                    if l.sparseRatio < 0.5 { flags.append("sparse: claims \(human(l.logicalBytes)), occupies \(human(l.bytes))") }
-                    if l.skippedVolumes > 0 { flags.append("\(l.skippedVolumes) other volume(s) excluded") }
-                    let tail = flags.isEmpty ? "" : " — " + flags.joined(separator: "; ")
-                    lines.append("  \(human(l.bytes)) · \(l.name) [\(l.kind)/\(l.recommend)]\(tail)")
+
+            if !o.breakdown.isEmpty {
+                lines.append("SPACE BREAKDOWN — WHAT THE BIG CHUNKS ACTUALLY ARE (non-overlapping children; what explains the content, tier/removability is separate):")
+                let roots = o.breakdown.map { BreakdownRenderBox($0) }
+                var pool: [BreakdownRenderBox] = roots.filter { !$0.node.children.isEmpty }
+                var estCount = roots.count
+                let lineBudget = 150
+                while estCount < lineBudget {
+                    let expandable = pool.filter { $0.kids == nil }
+                    guard let best = expandable.max(by: { $0.node.bytes < $1.node.bytes }) else { break }
+                    best.kids = best.node.children.map { BreakdownRenderBox($0) }
+                    for k in best.kids! where !k.node.children.isEmpty { pool.append(k) }
+                    estCount += best.kids!.count
                 }
+                func renderBox(_ box: BreakdownRenderBox, depth: Int) {
+                    let n = box.node
+                    let indent = String(repeating: "  ", count: depth + 1)
+                    var tail = "[\(n.category), tier=\(n.tier)"
+                    if n.agentMayTrash { tail += ", agent-trashable" }
+                    tail += "]"
+                    var whatShort = n.what
+                    if whatShort.count > 135 { whatShort = String(whatShort.prefix(135)) + "…" }
+                    var line = "\(indent)\(human(n.bytes)) · \(n.path)"
+                    if let boxKids = box.kids, !boxKids.isEmpty {
+                        let rem = max(0, n.bytes - n.childrenListedBytes)
+                        if rem >= max(drillMinB, 1_000_000_000) {
+                            line += " (other smaller parts: \(human(rem)))"
+                        }
+                        line += " [\(n.category)]"
+                        lines.append(line)
+                        for k in boxKids { renderBox(k, depth: depth + 1) }
+                    } else {
+                        lines.append("\(line) — \(whatShort) \(tail)")
+                    }
+                }
+                for r in roots { renderBox(r, depth: 0) }
                 lines.append("")
+                let rootsBytes = o.breakdownSummary["roots_bytes"] ?? 0
+                let unlisted = max(0, (cov["measured_user_data"] ?? 0) - rootsBytes)
+                lines.append("Breakdown roots cover \(human(rootsBytes)) across \(o.breakdown.count) top-level folders; "
+                    + "another \(human(unlisted)) sits in smaller top-level folders below threshold (all \(o.locations.count) locations are in structured locations[]).")
+            } else if !o.locations.isEmpty {
+                lines.append("TOP USER-DATA LOCATIONS (full list in structured locations[]):")
+                for l in o.locations.prefix(20) {
+                    lines.append("  \(human(l.bytes)) · \(l.path) [\(l.kind)/\(l.recommend)]")
+                }
             }
-            lines.append("System buckets are reported for accounting only — this tool will not delete them. "
-                + "For the removable list call scan_disk.")
-            lines.append("ALSO call scan_project_assets: scan_disk's whitelist cannot see regenerable "
-                + "assets inside projects (model weights, node_modules, .venv, build outputs) — often "
-                + "the largest removable space on a development machine.")
-            lines.append("AND call scan_unused: it rates everything else people stop needing (unused apps, "
-                + "old sessions, backups, duplicate tool versions, installers, stale projects) as "
-                + "safe / review / keep / blocked, so the advice covers more than caches.")
+            lines.append("")
+            lines.append("HOW TO PRESENT THIS TO THE USER (disclosure rule):")
+            lines.append("  1. Show the big items from SPACE BREAKDOWN and explain in plain words WHAT each is (who created it, what is inside).")
+            lines.append("  2. Let the user judge what is no longer needed — tier is only the cleanup cost label (safe = rebuildable cache, redo = re-download, risky = data loss if deleted, unknown = not in KB).")
+            lines.append("  3. Caches / regenerable items are ONE subset: supplement with scan_disk, scan_project_assets and scan_unused, but NEVER replace the breakdown with only those lists.")
+            lines.append("System buckets are accounting only and are never deleted.")
             // 扫不到就必须当场给出口，不能只说「读不全」。这是调用方（Agent）最容易
             // 漏掉、也是用户最容易以为「盘上有黑洞」的地方。
             if o.access.isBlocked {
@@ -943,7 +1025,11 @@ enum MCPServer {
             for c in report.children.prefix(limit) {
                 let kindTag = c.isDir ? "dir " : "file"
                 let un = c.unreadable ? " [partially unreadable — lower bound]" : ""
-                lines.append("  \(human(c.bytes).padding(toLength: 10, withPad: " ", startingAt: 0))  \(kindTag)  \(c.path)\(un)")
+                let tierTag = c.tier.map { " [tier=\($0)]" } ?? ""
+                var whatShort = c.what ?? ""
+                if whatShort.count > 100 { whatShort = String(whatShort.prefix(100)) + "…" }
+                let whatTail = whatShort.isEmpty ? "" : " — \(whatShort)"
+                lines.append("  \(human(c.bytes).padding(toLength: 10, withPad: " ", startingAt: 0))  \(kindTag)  \(c.path)\(un)\(tierTag)\(whatTail)")
             }
             if report.children.isEmpty && !report.isDir {
                 lines.append("  (target is a single file)")
@@ -973,13 +1059,20 @@ enum MCPServer {
                                           forceRequest: argBool(arguments, "force_request_access", default: false))
             let trashable = items.filter(\.agentMayTrash)
             let total = contentsUnionSize(trashable.map { ($0.path, $0.bytes) })
-            var text = accessWarningLines(access, extraUnreadableTargets: summary.unreadableTargets).joined(separator: "\n")
-            // 这句话必须留在返回文本里：模型看到「25 GB」很容易当成整块盘的用量。
+            let accessLines = accessWarningLines(access, extraUnreadableTargets: summary.unreadableTargets)
+            var text = accessLines.joined(separator: "\n")
+            if !accessLines.isEmpty { text += "\n" }
             text += "CLEANUP LIST ONLY — locations the knowledge base knows how to remove, "
-                + "NOT a whole-disk accounting (use disk_overview or scan_path for where space goes).\n"
+                + "NOT a whole-disk accounting (use disk_overview breakdown for where the big space goes).\n"
                 + "\(items.count) known locations found; agent may trash \(trashable.count) "
                 + "of them (\(human(total)) total, nested paths counted once). "
-                + "Use plan_cleanup with chosen paths."
+                + "Use plan_cleanup with chosen paths. Full structured list in items[]."
+            for it in items.prefix(60) {
+                text += "\n  \(human(it.bytes).padding(toLength: 10, withPad: " ", startingAt: 0))  [\(it.tier)\(it.agentMayTrash ? " / agent-trashable" : "")]  \(it.path)"
+            }
+            if items.count > 60 {
+                text += "\n  … and \(items.count - 60) more in structured items[]"
+            }
             return (ToolOut(text: text, structured: [
                 "items": structifyArray(items),
                 "access": structify(access),
@@ -993,9 +1086,15 @@ enum MCPServer {
             }
             let item = await agentExplain(path: path)
             var text = "\(item.path) · \(human(item.bytes)) · tier \(item.tier)"
-            if let n = item.name { text += "\n\(n)" }
+            if let n = item.name { text += "\nName: \(n)" }
+            if let w = item.what { text += "\nWhat: \(w)" }
+            if let ws = item.whatSource { text += " [what_source=\(ws)]" }
             if let d = item.ifDeleted { text += "\nIf deleted: \(d)" }
+            if let r = item.howToRestore { text += "\nRestore: \(r)" }
             text += "\nagent may trash: \(item.agentMayTrash ? "yes" : "NO (\(item.refusal?.rawValue ?? "?"))")"
+            if item.tier == VerdictTier.unknown.rawValue {
+                text += "\nNote: tier unknown means not in the cleanup whitelist — NOT proof it is junk or safe. Use 'What' and 'Largest/structure' to explain to the user and let them decide."
+            }
             return (ToolOut(text: text, structured: structify(item)), false)
 
         case "plan_cleanup":
@@ -1016,7 +1115,8 @@ enum MCPServer {
                     text += plan.refused.map { item -> String in
                         var s = "  \(item.path) — \(item.refusal?.rawValue ?? "?")"
                         if !userApproved, item.humanMayTrash,
-                           item.refusal == .unknownToKnowledgeBase || item.refusal == .notAKnownLocation {
+                           item.refusal == .unknownToKnowledgeBase || item.refusal == .notAKnownLocation
+                            || item.refusal == .needsHumanApproval {
                             s += " (if the user explicitly approves, re-run plan_cleanup with user_approved=true)"
                         }
                         return s
@@ -1039,7 +1139,8 @@ enum MCPServer {
                     for item in refused {
                         var s = "  \(item.path) — \(item.refusal?.rawValue ?? "?")"
                         if !userApproved, item.humanMayTrash,
-                           item.refusal == .unknownToKnowledgeBase || item.refusal == .notAKnownLocation {
+                           item.refusal == .unknownToKnowledgeBase || item.refusal == .notAKnownLocation
+                            || item.refusal == .needsHumanApproval {
                             s += " (if the user explicitly approves, re-run plan_cleanup with user_approved=true)"
                         }
                         text += "\n" + s

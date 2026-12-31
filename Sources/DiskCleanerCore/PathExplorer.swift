@@ -22,9 +22,15 @@ public struct PathChildEntry: Encodable {
     public let isDir: Bool
     /// 这棵子树里存在权限读不到（EPERM/EACCES）的目录——bytes 只是下限
     public let unreadable: Bool
+    /// 内容语义：这项是什么（知识库词条或结构画像；与能不能删分开）
+    public let what: String?
+    public let category: String?
+    /// 知识库四档：safe | redo | risky | unknown（unknown 只表示知识库没收录，不代表能删或不能删）
+    public let tier: String?
 
     public init(path: String, name: String, bytes: Int64, logicalBytes: Int64,
-                files: Int, isDir: Bool, unreadable: Bool) {
+                files: Int, isDir: Bool, unreadable: Bool,
+                what: String? = nil, category: String? = nil, tier: String? = nil) {
         self.path = path
         self.name = name
         self.bytes = bytes
@@ -32,6 +38,9 @@ public struct PathChildEntry: Encodable {
         self.files = files
         self.isDir = isDir
         self.unreadable = unreadable
+        self.what = what
+        self.category = category
+        self.tier = tier
     }
 }
 
@@ -153,6 +162,7 @@ public enum PathExplorer {
         var files: Int = 0
         var isDir = true
         var unreadable = false
+        var extBytes: [String: Int64] = [:]
     }
 
     /// 只读扫描任意文件或目录。不跨卷、不跟随符号链接、跳过根下一层的 `.Trash`。
@@ -229,6 +239,8 @@ public enum PathExplorer {
             acc.bytes += phys
             acc.logical += logi
             acc.files += 1
+            let ext = (filePath as NSString).pathExtension
+            acc.extBytes[ext, default: 0] += phys
             childAcc[ck] = acc
 
             let mt = st.st_mtimespec.tv_sec
@@ -317,10 +329,23 @@ public enum PathExplorer {
                 .sorted { $0.createdBytes > $1.createdBytes }
         }
 
+        let vindex = VerdictIndex.shared
         var children: [PathChildEntry] = childAcc.map { ck, a in
-            PathChildEntry(path: ck, name: URL(fileURLWithPath: ck).lastPathComponent,
-                           bytes: a.bytes, logicalBytes: max(a.logical, a.bytes),
-                           files: a.files, isDir: a.isDir, unreadable: a.unreadable)
+            var what: String? = nil
+            var cat: String? = nil
+            if a.isDir && a.bytes >= 50_000_000 {
+                let sem = SpaceExplainer.quickExplain(path: ck, isDir: true, bytes: a.bytes, extBytes: a.extBytes)
+                what = sem.what
+                cat = sem.category
+            } else if !a.isDir {
+                let ext = (ck as NSString).pathExtension
+                what = "\((ck as NSString).lastPathComponent) (\(extensionGroupName(for: ext)))"
+            }
+            return PathChildEntry(path: ck, name: URL(fileURLWithPath: ck).lastPathComponent,
+                                  bytes: a.bytes, logicalBytes: max(a.logical, a.bytes),
+                                  files: a.files, isDir: a.isDir, unreadable: a.unreadable,
+                                  what: what, category: cat,
+                                  tier: vindex.verdict(for: ck).tier.rawValue)
         }
         children.sort { $0.bytes > $1.bytes }
         bigFiles.sort { $0.bytes > $1.bytes }

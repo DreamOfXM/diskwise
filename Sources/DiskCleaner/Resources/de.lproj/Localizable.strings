@@ -1328,3 +1328,15 @@
 "系统 SwiftUI 拖拽图片产生的临时缓存" = "Temporärer Cache durch systemseitiges SwiftUI-Bildziehen";
 "系统自动重建" = "Wird vom System automatisch neu aufgebaut";
 "若更新尚未安装完成，需重新下载安装包；已安装版本不受影响" = "Ist die Installation eines Updates noch nicht abgeschlossen, muss der Installer erneut geladen werden; installierte Versionen sind nicht betroffen";
+
+// 2.4.5 additions
+"Chrome 签名克隆临时副本" = "Chrome-Code-Signatur-Klon-Dateien";
+"macOS 为 Chrome 代码签名校验生成的临时克隆副本（code_sign_clone），在 /var/folders 的 X 目录下反复堆积" = "Temporäre Klone von Chrome.app, die macOS zur Code-Signaturprüfung erstellt (code_sign_clone), und die sich unter /var/folders im Ordner X immer wieder ansammeln";
+"不影响 Chrome 程序本体、书签、密码、扩展或浏览记录；系统需要时会重新生成" = "Hat keinen Einfluss auf Chrome selbst, Lesezeichen, Passwörter, Erweiterungen oder den Browserverlauf; macOS erstellt sie bei Bedarf neu";
+"由系统自动重新生成，无需手动恢复（移入废纸篓后需清空废纸篓才释放空间）" = "Werden von macOS bei Bedarf automatisch neu erstellt; den Papierkorb zuerst leeren, um Speicher freizugeben";
+"爱奇艺播放与CDN日志" = "iQiyi-Wiedergabe- und CDN-Protokolle";
+"爱奇艺客户端在视频播放与 P2P/CDN 分发过程中写下的运行日志（logdir/hcdn_log），单个日志文件可达数百 MB" = "Laufzeitprotokolle, die der iQiyi-Client bei Videowiedergabe und P2P/CDN-Verteilung schreibt (logdir/hcdn_log); einzelne Dateien können mehrere hundert MB groß werden";
+"不影响爱奇艺已下载的视频、观看记录、收藏或账号登录状态；删除后客户端会写入新的日志" = "Hat keinen Einfluss auf heruntergeladene Videos, Wiedergabeverlauf, Favoriten oder das Konto-Login in iQiyi; neue Protokolle werden beim nächsten Start geschrieben";
+"客户端下次运行时自动生成新的日志文件，无需手动恢复" = "Der Client erstellt beim nächsten Start automatisch neue Protokolldateien; keine manuelle Wiederherstellung nötig";
+
+// 2.4.5 additions

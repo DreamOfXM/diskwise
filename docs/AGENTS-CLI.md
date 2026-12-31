@@ -235,14 +235,14 @@ MCP 仅在 Homebrew / GitHub 直链版可用；Mac App Store 版不带 CLI 且�
 
 | 工具 | 说明 |
 |---|---|
-| `disk_overview(request_access?, force_request_access?)` | 只读：整盘账——每块空间都有归属（闭合账，没有「没量到」的黑洞）、按体积排序的位置清单、以及一个 `access` 字段：哪些目录因权限读不到、当前有没有完全磁盘访问、下一步怎么授权。回答「磁盘空间都去哪了」用它 |
+| `disk_overview(request_access?, force_request_access?, include_breakdown?, breakdown_min_bytes?, drill_min_bytes?, breakdown_depth?)` | 只读：整盘账 + **大头拆解（disclosure-first）**——闭合账（每块空间都有归属）、非重叠 `breakdown[]` 树（默认 ≥500MB 的位置拆到 4 层、子项 ≥600MB 展开，每个节点带 `what`/`category`/`origin`/`tier`/`what_source` 与互不重叠的 `children[]`），文本树贪心优先展开最大分支并对账已列/未列字节；`breakdown_summary` 给出根合计。另含 `access` 权限披露。回答「磁盘空间都去哪了、这几百 G 到底是什么」用它 |
 | `open_access_settings()` | 打开系统设置「隐私与安全性 → 完全磁盘访问权限」。当扫描报读不到的目录时调它——macOS 不允许程序自己授权，必须由人勾；新拉起的扫描子进程通常立即继承权限，若仍报未授权则重启客户端的 MCP 连接后重扫 |
 | `scan_disk(category?, min_bytes?, request_access?, force_request_access?)` | 只读：**只能删的清单**——知识库认识的位置，不是整盘用量。它的合计远小于盘的已用空间，这是设计如此；要查空间去向用 `disk_overview` |
 | `scan_path(path, limit?, top_files?, request_access?, force_request_access?)` | 只读：**任意路径下钻**（不限知识库白名单）——直接子项大小排行、最大文件 Top N、按创建时间（birthtime）的近 7/14/30 天新增字节与按修改时间（mtime）的改动字节，以及一级子项增长排行。返回物理/逻辑字节、`partial` 与受阻路径列表。查「某个目录最近为什么暴涨」用它 |
 | `scan_project_assets(roots?, min_bytes?, stale_days?, request_access?, force_request_access?)` | 只读：**白名单看不到的那部分**——项目内部的可再生资产（模型权重、node_modules、.venv、构建产物、历史跑分）。按 inode 去重硬链接（HuggingFace 的 snapshots/blobs 只算一次），资产根互不嵌套、按物理字节 `st_blocks×512` 计量并另给 `logical_bytes`，每个资产带恢复方式。把报出的路径交给 `plan_cleanup` 才真正进清理流程 |
 | `scan_unused(roots?, min_bytes?, stale_days?, request_access?, force_request_access?)` | 只读：**建议层**——很久没打开的应用、旧会话历史、备份/快照、同一工具的多个版本、装完没删的安装包、没人管的旧项目、应用卸载后留下的数据、废纸篓。每条带 `recommend`：`safe` / `review` / `keep` / `blocked`（附 `blocked_reason` 与 `user_action`）。体积是物理占盘。**只给建议，不删任何东西** |
-| `explain_path(path)` | 只读：一个路径的完整画像与拒绝原因 |
-| `plan_cleanup(paths[], user_approved?)` | 只读：生成计划。**description 要求模型把摘要给用户看、取得同意后再执行**。知识库外的 `unknown_to_knowledge_base` / `not_a_known_location` 项，在用户明确同意后传 `user_approved: true` 才放行；`may_lose_data` / `protected` / `symlink` 即使传了也拒。若部分或全部被拒，返回文本与 `structured.refused` 逐项列出拒绝原因（不会只报一句 `invalid_path`） |
+| `explain_path(path)` | 只读：一个路径的完整画像与拒绝原因。文本显式打印 `What:`（附 `[what_source=...]`）与 `If deleted:`；知识库未命中时 `what` 由已安装 App 归属、路径语义（模拟器名/容器/日志/模型等）与文件类型构成兜底推断（`what_source=inferred_profile`），`tier` 仍为 `unknown`，不会冒充知识库结论 |
+| `plan_cleanup(paths[], user_approved?)` | 只读：生成计划。**description 要求模型把摘要给用户看、取得同意后再执行**。知识库外的 `unknown_to_knowledge_base` / `not_a_known_location` 项，以及 `$TMPDIR`（`/var/folders/.../T/`）下的子项（严格模式返回 `needs_human_approval`），在用户明确同意后传 `user_approved: true` 才放行；`may_lose_data` / `protected` / `symlink` 即使传了也拒。若部分或全部被拒，返回文本与 `structured.refused` 逐项列出拒绝原因（不会只报一句 `invalid_path`） |
 | `execute_cleanup(plan_id)` | 按计划移入废纸篓（可撤销，`destructiveHint: false`）。**移入废纸篓不等于立即释放磁盘空间**：返回 `space_reclaimed_now: false` 并提示需清空废纸篓后才真正回收，附带 `undo` 撤销编号。单条失败返回 `reason`（权限问题为 `permission_denied`）、`detail`、`next_step`，整包失败时尽量给出可拆分重试的子路径 `suggested_subpaths` |
 | `undo_cleanup(operation_id?)` | 整单恢复 |
 | `cleanup_history(limit?)` | 只读：最近操作 |
@@ -250,8 +250,15 @@ MCP 仅在 Homebrew / GitHub 直链版可用；Mac App Store 版不带 CLI 且�
 | `diag_velocity()` | 只读：每个崩溃转储条目「本次 vs 上一轮」的增长差；`tier: fast`（突发）/ `growth`（长间隔累积） |
 | `diag_probe(path)` | 只读：一个崩溃转储目录的内容归属（读样本文件头 64 KB，指纹永远脱敏输出）。本地「内容探针」开关关闭时拒绝 |
 
+**先披露大头是什么，再列能删什么（2.4.5 起的口径）**：用户最常问的是「这 360 G 到底是什么」，
+而不是只问哪些缓存无风险可删。`disk_overview` 的 `breakdown` 树负责把大头拆开、解释谁产生的、
+里面装什么；**`what`（是什么）与 `tier`（可删性）解耦**——`what` 写得再清楚也不代表可以删，
+`unknown` 只表示知识库没收录这个固定位置（此时看 `what_source` 区分词条结论与画像推断），
+能不能删仍以 `tier` / `agent_may_trash` / `refusal` 为准。把大头摆给用户、让用户自己判断要不要删，
+缓存白名单（`scan_disk`）只是其中可安全清理的子集。
+
 **四个工具各管一段，别拿错**：
-- `disk_overview` 回答「盘满是因为什么」（整盘量体积，每块有归属）。
+- `disk_overview` 回答「盘满是因为什么、大头是什么」（整盘量体积 + `breakdown` 非重叠拆解树，每块有归属）。
 - `scan_disk` 回答「哪些缓存能安全删」（知识库白名单固定路径）。
 - `scan_project_assets` 回答「项目里那些过期的、非缓存的东西能不能删」（模型权重、依赖、构建产物、旧跑分）——这部分白名单永远扫不到，在一台开发机上常常是最大的可腾空间。
 - `scan_unused` 回答「还有什么是我不要了的」（应用、会话、备份、旧版本、安装包、旧项目）——它给结论，不动手。

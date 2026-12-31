@@ -42,6 +42,8 @@ public enum AgentRefusal: String, Codable {
     /// 路径落在某个认识的位置**里面**，但它本身不是认识的位置。
     /// 缓存目录里用户自己建的文件夹就是这一档：agent 不能点名它，人可以。
     case notAKnownLocation = "not_a_known_location"
+    /// 位于 $TMPDIR（/var/folders/.../T/）子项：进程临时文件区，只有用户明确批准（user_approved=true）才放行。
+    case needsHumanApproval = "needs_human_approval"
 }
 
 /// 一个路径在 agent 眼里的完整画像。给人看的解释字段（what 等）是英文。
@@ -60,23 +62,25 @@ public struct AgentItem: Codable {
     public let humanMayTrash: Bool
     /// 严格模式被拒时的原因；通过时为 nil。
     public let refusal: AgentRefusal?
-    /// 这条画像从哪来：knowledge_base（词条）或 signature（引擎自管缓存签名）。
-    /// 旧 JSON/计划文件里没有该字段，解码为 nil——当 knowledge_base 展示即可。
+    /// 这条画像从哪来：knowledge_base（词条或未命中词条时的默认口径）或 signature（引擎自管缓存签名）。
+    /// what 自身的解释来源另看 what_source，不动 source 的旧契约。
     public let source: String?
+    /// `what` 的来源：knowledge_base | inferred_profile（what 与 tier 解耦的凭据）。
+    public let whatSource: String?
 
     enum CodingKeys: String, CodingKey {
-        case path, bytes, name, tier, exact, what
+        case path, bytes, name, tier, exact, what, refusal, source
         case ifDeleted = "if_deleted"
         case howToRestore = "how_to_restore"
         case agentMayTrash = "agent_may_trash"
         case humanMayTrash = "human_may_trash"
-        case refusal, source
+        case whatSource = "what_source"
     }
 
     init(path: String, bytes: Int64, name: String?, tier: String, exact: Bool,
          what: String?, ifDeleted: String?, howToRestore: String?,
          agentMayTrash: Bool, humanMayTrash: Bool, refusal: AgentRefusal?,
-         source: String? = nil) {
+         source: String? = nil, whatSource: String? = nil) {
         self.path = path
         self.bytes = bytes
         self.name = name
@@ -89,6 +93,7 @@ public struct AgentItem: Codable {
         self.humanMayTrash = humanMayTrash
         self.refusal = refusal
         self.source = source
+        self.whatSource = whatSource
     }
 }
 
@@ -369,6 +374,11 @@ func agentPipeline(_ raw: String, index: VerdictIndex) -> AgentPathCheck {
         // 认识的位置里面的子路径不是认识的位置：人可以（下钻页同款自由），agent 不行
         if !v.exact { refusal = .notAKnownLocation }
     }
+    if isUserTempSubitem(url) {
+        // $TMPDIR 子项：运行中的进程可能正在写文件。严格 agent 永不自动删；
+        // humanOverride 下只要不是 risky 就放行（humanRefusal 为 nil 时）。
+        refusal = humanRefusal ?? .needsHumanApproval
+    }
     return .init(url: url, tier: v.tier, exact: v.exact, entry: v.entry,
                  refusal: refusal, humanRefusal: humanRefusal)
 }
@@ -380,18 +390,46 @@ func agentItem(_ c: AgentPathCheck, bytes: Int64) -> AgentItem {
         guard let zh else { return nil }
         return enText(zh) ?? zh
     }
+    if let entry = c.entry {
+        var what = en(entry.what)
+        var whatSource = "knowledge_base"
+        if let sim = SpaceExplainer.simulatorDeviceLabel(path: c.url.path) {
+            // 知识库只写了「所有模拟器磁盘」的通用说明；附上 device.plist 的具体机型与开关机状态
+            let label = "iOS simulator device '\(sim.name)' (\(sim.state)) — simulated device disk holding OS data, installed apps and app data."
+            what = (what != nil ? label + " " + what! : label)
+            whatSource = "knowledge_base+device_plist"
+        }
+        return AgentItem(path: c.url.path,
+                         bytes: bytes,
+                         name: en(entry.name),
+                         tier: c.tier.rawValue,
+                         exact: c.exact,
+                         what: what,
+                         ifDeleted: en(entry.whatif),
+                         howToRestore: en(entry.rec),
+                         agentMayTrash: c.refusal == nil,
+                         humanMayTrash: c.humanRefusal == nil,
+                         refusal: c.refusal,
+                         source: c.signature ? "signature" : "knowledge_base",
+                         whatSource: whatSource)
+    }
+    // 知识库不认识：解释「这是什么」用结构画像兜底，tier 与拒绝码保持不变（解耦 what 与 tier）。
+    var isDirFlag: ObjCBool = false
+    let existed = FileManager.default.fileExists(atPath: c.url.path, isDirectory: &isDirFlag)
+    let sem = SpaceExplainer.quickExplain(path: c.url.path, isDir: existed && isDirFlag.boolValue, bytes: bytes)
     return AgentItem(path: c.url.path,
                      bytes: bytes,
-                     name: en(c.entry?.name),
+                     name: nil,
                      tier: c.tier.rawValue,
                      exact: c.exact,
-                     what: en(c.entry?.what),
-                     ifDeleted: en(c.entry?.whatif),
-                     howToRestore: en(c.entry?.rec),
+                     what: sem.what,
+                     ifDeleted: sem.ifDeleted,
+                     howToRestore: nil,
                      agentMayTrash: c.refusal == nil,
                      humanMayTrash: c.humanRefusal == nil,
                      refusal: c.refusal,
-                     source: c.signature ? "signature" : "knowledge_base")
+                     source: "knowledge_base",
+                     whatSource: "inferred_profile")
 }
 
 // MARK: - 状态目录
