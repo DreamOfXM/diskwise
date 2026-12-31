@@ -52,13 +52,13 @@ VOLNAME="DiskWise"
 # 编译期开关 -DAPPSTORE：商店版进沙盒、出 .pkg、用 Apple Distribution 签名。
 # 它不决定收费展示——那是 `Channel.showsPricing`，见 Sources/DiskCleaner/Product.swift。
 CHANNEL="${CHANNEL:-oss}"
-SWIFT_FLAGS=""
+SWIFT_FLAGS="${SWIFT_FLAGS:-}"
 ARTIFACT_SUFFIX=""
 ENTITLEMENTS="$BUILD_DIR/entitlements.plist"
 # 上传被拒「重复的 version + build 组合」时，用 BUILD_NUMBER=2 重出一版
 BUILD_NUMBER="${BUILD_NUMBER:-$VERSION}"
 if [ "$CHANNEL" = "appstore" ]; then
-	SWIFT_FLAGS="-Xswiftc -DAPPSTORE"
+	SWIFT_FLAGS="${SWIFT_FLAGS:-} -Xswiftc -DAPPSTORE"
 	ARTIFACT_SUFFIX="-appstore"
 	ENTITLEMENTS="$BUILD_DIR/entitlements-appstore.plist"
 fi
