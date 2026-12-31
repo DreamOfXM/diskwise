@@ -17,7 +17,10 @@ import Darwin
 public struct RegenAsset: Encodable {
     public let path: String
     public let name: String
+    /// 物理占用（st_blocks × 512）：删除后能腾出的真实空间
     public let bytes: Int64
+    /// 文件逻辑大小相加（st_size）：与 bytes 差距大说明有稀疏文件
+    public let logicalBytes: Int64
     public let kind: String       // model_weights | dependency | build_output | bytecode_cache | history
     public let staleDays: Int
     public let freshness: String  // recent | weeks_old | stale | very_stale
@@ -26,8 +29,22 @@ public struct RegenAsset: Encodable {
 
     enum CodingKeys: String, CodingKey {
         case path, name, bytes, kind, restore, note
+        case logicalBytes = "logical_bytes"
         case staleDays = "stale_days"
         case freshness
+    }
+
+    public init(path: String, name: String, bytes: Int64, logicalBytes: Int64, kind: String,
+                staleDays: Int, freshness: String, restore: String, note: String) {
+        self.path = path
+        self.name = name
+        self.bytes = bytes
+        self.logicalBytes = logicalBytes
+        self.kind = kind
+        self.staleDays = staleDays
+        self.freshness = freshness
+        self.restore = restore
+        self.note = note
     }
 }
 
@@ -37,11 +54,14 @@ public struct RegenAssetsReport: Encodable {
     public let totalBytes: Int64
     public let assetCount: Int
     public let notes: [String]
+    /// 遍历中因权限（EPERM/EACCES）没能进去的目录路径——不再被 enumerator 静默吞掉
+    public let unreadablePaths: [String]
 
     enum CodingKeys: String, CodingKey {
         case roots, assets, notes
         case totalBytes = "total_bytes"
         case assetCount = "asset_count"
+        case unreadablePaths = "unreadable_paths"
     }
 }
 
@@ -59,7 +79,8 @@ public enum RegenAssetScanner {
     private static let modelExts: Set<String> = ["safetensors", "ckpt", "pth", "onnx", "gguf", "bin"]
 
     private struct Acc {
-        var bytes: Int64 = 0
+        var bytes: Int64 = 0        // 物理占用（st_blocks * 512）
+        var logicalBytes: Int64 = 0 // 文件逻辑大小（st_size）
         var newest: time_t = 0
         var files = 0
         var kind = "build_output"
@@ -98,43 +119,57 @@ public enum RegenAssetScanner {
     private struct Partial {
         var seen = Set<String>()       // dev+inode，硬链接只算一次
         var groups: [String: Acc] = [:]
+        var unreadable = Set<String>()
     }
 
     private static func scanOne(root: String) -> Partial {
         var p = Partial()
-        guard let en = FileManager.default.enumerator(atPath: root) else { return p }
-        while let rel = en.nextObject() as? String {
-            let full = (root as NSString).appendingPathComponent(rel)
-            // 第一道闸：字符串层面先判断是不是资产，不是就零系统调用跳过
-            guard let g = assetRoot(for: full) else { continue }
-            // 只有命中的文件才 stat：拿体积 + 硬链接身份
-            var st = stat()
-            guard lstat(full, &st) == 0 else { continue }
-            let mode = st.st_mode & S_IFMT
-            if mode == S_IFDIR || mode == S_IFLNK { continue }
-            let key = "\(st.st_dev)-\(st.st_ino)"
-            if p.seen.contains(key) { continue }
-            p.seen.insert(key)
+        let fm = FileManager.default
+        var stack = [root]
+        while let dir = stack.popLast() {
+            guard let kids = try? fm.contentsOfDirectory(atPath: dir) else {
+                let err = probeErrno(dir)
+                if err == EPERM || err == EACCES { p.unreadable.insert(dir) }
+                continue
+            }
+            for k in kids {
+                let full = (dir as NSString).appendingPathComponent(k)
+                // 符号链接不跟随（与 dirSizeReport 一致）：既不数别人的字节，也不进别人的资产根
+                var st = stat()
+                guard lstat(full, &st) == 0 else { continue }
+                let mode = st.st_mode & S_IFMT
+                if mode == S_IFLNK { continue }
+                if mode == S_IFDIR {
+                    stack.append(full)
+                    continue
+                }
+                // 第一道闸：字符串层面先判断是不是资产
+                guard let g = assetRoot(for: full) else { continue }
+                let key = "\(st.st_dev)-\(st.st_ino)"
+                if p.seen.contains(key) { continue }
+                p.seen.insert(key)
 
-            var a = p.groups[g] ?? Acc()
-            a.bytes += Int64(st.st_size)
-            a.files += 1
-            if st.st_mtimespec.tv_sec > a.newest { a.newest = st.st_mtimespec.tv_sec }
-            let c = classify(root: g, file: full)
-            a.kind = c.kind; a.restore = c.restore; a.note = c.note
-            p.groups[g] = a
+                var a = p.groups[g] ?? Acc()
+                a.bytes += Int64(st.st_blocks) * 512
+                a.logicalBytes += Int64(st.st_size)
+                a.files += 1
+                if st.st_mtimespec.tv_sec > a.newest { a.newest = st.st_mtimespec.tv_sec }
+                let c = classify(root: g, file: full)
+                a.kind = c.kind; a.restore = c.restore; a.note = c.note
+                p.groups[g] = a
+            }
         }
         return p
     }
 
     public static func scan(roots: [String]? = nil, minBytes: Int64 = 100_000_000,
                             staleDays: Int = 0) -> RegenAssetsReport {
-        let scanRoots = roots ?? defaultRoots()
+        // 调用方传入的根本身若有嵌套（如同时传 ~/proj 和 ~/proj/sub），先去掉被包含的根，
+        // 否则同一批文件会在不同 Partial 里各算一遍。
+        let scanRoots = dropNested(roots ?? defaultRoots())
         let now = time(nil)
-        // 并发扫各根（6 路，跟 wholeDiskOverview 一致）：75 个根顺序扫会拖到几分钟。
-        // 每根返回局部结果，主线程合并时按 inode 去重（跨根的硬链接也只算一次）。
-        var seen = Set<String>()
         var groups: [String: Acc] = [:]
+        var unreadable = Set<String>()
         var i = 0
         while i < scanRoots.count {
             let wave = Array(scanRoots[i..<min(i + 6, scanRoots.count)])
@@ -147,29 +182,47 @@ public enum RegenAssetScanner {
                 for (g, a) in part.groups {
                     var merged = groups[g] ?? Acc()
                     merged.bytes += a.bytes
+                    merged.logicalBytes += a.logicalBytes
                     merged.files += a.files
                     if a.newest > merged.newest { merged.newest = a.newest }
                     merged.kind = a.kind; merged.restore = a.restore; merged.note = a.note
                     groups[g] = merged
                 }
-                seen.formUnion(part.seen)
+                unreadable.formUnion(part.unreadable)
             }
         }
 
-        let cal = Calendar(identifier: .gregorian)
-        let assets: [RegenAsset] = groups.compactMap { path, a in
+        // 把所有细分资产组归并到**最外层**资产根（如 `app/build` 与 `app/build/out` 统一归 `app/build`）：
+        // 每个文件的字节恰好落在唯一的归并根里，既不重复加总，也不会因为滤掉子组而漏字节。
+        let allRoots = Array(groups.keys)
+        let outerRoots = dropNested(allRoots)
+        var mergedOuter: [String: Acc] = [:]
+        for r in allRoots {
+            guard let owner = outerRoots.first(where: { r == $0 || r.hasPrefix($0 + "/") }),
+                  let a = groups[r] else { continue }
+            var m = mergedOuter[owner] ?? Acc()
+            m.bytes += a.bytes
+            m.logicalBytes += a.logicalBytes
+            m.files += a.files
+            if a.newest > m.newest { m.newest = a.newest }
+            if m.kind == "build_output" || a.kind != "build_output" {
+                m.kind = a.kind; m.restore = a.restore; m.note = a.note
+            }
+            mergedOuter[owner] = m
+        }
+
+        let assets: [RegenAsset] = mergedOuter.compactMap { path, a in
             guard a.bytes >= minBytes else { return nil }
-            let age = max(0, Int((now - a.newest) / 86400))
+            let age = a.newest > 0 ? max(0, Int((now - a.newest) / 86400)) : 0
             guard age >= staleDays else { return nil }
             let fresh: String
             if age < 7 { fresh = "recent" }
             else if age < 30 { fresh = "weeks_old" }
             else if age < 90 { fresh = "stale" }
             else { fresh = "very_stale" }
-            _ = cal   // 保留 Calendar 供以后按自然日统计
             return RegenAsset(path: path,
                               name: (path as NSString).lastPathComponent,
-                              bytes: a.bytes, kind: a.kind,
+                              bytes: a.bytes, logicalBytes: a.logicalBytes, kind: a.kind,
                               staleDays: age, freshness: fresh,
                               restore: a.restore, note: a.note)
         }.sorted { $0.bytes > $1.bytes }
@@ -179,16 +232,19 @@ public enum RegenAssetScanner {
             "REGENERABLE ASSETS — not system caches. These were downloaded or generated for projects "
                 + "(model weights, dependencies, build outputs). Deleting them does NOT remove source "
                 + "code or your own files; it only means re-downloading or rebuilding later.",
-            "Hard links are deduplicated by inode: HuggingFace snapshots/blobs sharing the same blocks "
-                + "are counted once. Delete the whole reported asset root (e.g. hf/hub, not just "
-                + "snapshots) or the space will not actually be reclaimed.",
-            "Only the reported paths are safe to pass to plan_cleanup. State/runtime data directories "
-                + "are deliberately not classified as assets and will not appear here.",
+            "Hard links are deduplicated by inode and nested asset roots are merged into their outermost "
+                + "root: items in assets[] never overlap, so total_bytes is an exact sum. "
+                + "bytes = physical space on disk (st_blocks x 512); logical_bytes = file sizes.",
+            "Only the reported paths are safe to pass to plan_cleanup. Many of these paths are not in the "
+                + "cache knowledge base and will be refused as unknown_to_knowledge_base unless "
+                + "the user approves: after showing the list and getting explicit consent, call "
+                + "plan_cleanup with user_approved=true.",
             "Read-only. Freshness is based on the newest file in each asset; 'very_stale' means nothing "
                 + "inside was touched in over 90 days.",
         ]
         return RegenAssetsReport(roots: scanRoots, assets: assets, totalBytes: total,
-                                 assetCount: assets.count, notes: notes)
+                                 assetCount: assets.count, notes: notes,
+                                 unreadablePaths: unreadable.sorted())
     }
 
     /// 从文件路径往上找可删除的资产根。HuggingFace 布局特殊处理：
@@ -209,15 +265,19 @@ public enum RegenAssetScanner {
         let comps = path.split(separator: "/").map(String.init)
         if let ext = comps.last?.split(separator: ".").last?.lowercased(),
            modelExts.contains(ext), comps.count >= 2 {
-            // 独立的权重文件：归到它自己的父目录（若父目录本身不是资产根）
+            // 独立的权重文件：先按所属构建根归，若不在任何构建根里再归父目录
+            if let g = deepestRootDir(comps: comps) { return g }
             return "/" + comps.dropLast().joined(separator: "/")
         }
-        if comps.count >= 2 {
-            for i in stride(from: comps.count - 2, through: 1, by: -1) {
-                if rootNames.contains(comps[i]) {
-                    return "/" + comps[0...i].joined(separator: "/")
-                }
-            }
+        return deepestRootDir(comps: comps)
+    }
+
+    /// 从深到浅找资产根：避免上层容器目录（如 `~/out`、`~/build-src`）被误认成资产根、把源码吞进来。
+    /// 末端子目录（如 `.../build/.../out`）若被单独命中，会在 scan 的 outerRoots 归并阶段并进 `.../build`。
+    private static func deepestRootDir(comps: [String]) -> String? {
+        guard comps.count >= 2 else { return nil }
+        for i in stride(from: comps.count - 2, through: 1, by: -1) where rootNames.contains(comps[i]) {
+            return "/" + comps[0...i].joined(separator: "/")
         }
         return nil
     }

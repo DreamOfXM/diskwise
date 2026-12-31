@@ -1,7 +1,7 @@
 {
   "_说明": "DiskWise 安全知识库：name/what/whatif/rec/path/level(safe|warn)/cost(只在 warn 上写：redo＝删了重新下载或重装就能回来 | data＝删了就真没了，重下也回不来)/grp(general 应用缓存 | cn_app 国产 App | dev 开发工具)/app(归属 App 包名，行首挂它的真图标)/icon(官方品牌标文件名，只给没有 .app 的命令行工具)/tags(可选,跨分组标签,如 ai_models:CLI 的 --category 按它筛)/docs(可选,官方链接)。运行时按 name 覆盖或扩充内置条目；路径支持 * 通配；不存在的路径不会出现在扫描结果里。欢迎 PR 补充。",
   "version": 1,
-  "updated": "2026-10-26",
+  "updated": "2026-12-31",
   "entries": [
     {
       "name": "ChatGPT 桌面版崩溃转储",
@@ -917,6 +917,71 @@
       "level": "safe",
       "grp": "dev",
       "app": "dev.zcode.app"
+    },
+    {
+      "name": "Dart pub 依赖缓存",
+      "what": "Dart / Flutter 的 pub 包下载缓存（~/.pub-cache）",
+      "whatif": "删掉后下次拉取依赖要重新下载；不删项目里的 pubspec.lock 和源码",
+      "rec": "无需恢复；flutter pub get / dart pub get 自动重新下载",
+      "path": "~/.pub-cache",
+      "level": "safe",
+      "grp": "dev"
+    },
+    {
+      "name": "Qoder 插件缓存",
+      "what": "Qoder 已下载插件的缓存副本",
+      "whatif": "插件本体若只存在缓存里需重新安装，不会影响配置与项目代码",
+      "rec": "在 Qoder 插件页重新安装缺失插件即可",
+      "path": "~/.qoder/plugins/cache",
+      "level": "warn",
+      "cost": "redo",
+      "grp": "dev",
+      "app": "com.qoder.app"
+    },
+    {
+      "name": "ZCode 图片缓存",
+      "what": "ZCode 会话中加载过的图片缓存",
+      "whatif": "删掉后查看历史图片时可能需重新加载或重新粘贴原图",
+      "rec": "无需恢复；后续加载图片自动重建缓存",
+      "path": "~/.zcode/cli/image-cache",
+      "level": "safe",
+      "grp": "dev"
+    },
+    {
+      "name": "Chrome 更新下载缓存",
+      "what": "GoogleUpdater 下载的 Chrome 更新安装包缓存",
+      "whatif": "删掉只影响已下载但未装完的更新包，当前 Chrome 不受影响",
+      "rec": "下次 Chrome 自动更新会重新下载",
+      "path": "~/Library/Application Support/Google/GoogleUpdater/crx_cache",
+      "level": "safe",
+      "grp": "general"
+    },
+    {
+      "name": "GoogleUpdater 更新缓存",
+      "what": "Google 更新器下载的更新包临时文件",
+      "whatif": "删掉只影响尚未安装的更新包，不影响已安装的软件",
+      "rec": "下次更新时自动重新下载",
+      "path": "~/Library/Caches/GoogleUpdater",
+      "level": "safe",
+      "grp": "general"
+    },
+    {
+      "name": "SwiftUI 拖拽临时缓存",
+      "what": "系统 SwiftUI 拖拽图片产生的临时缓存",
+      "whatif": "删掉不影响应用数据，拖拽功能会重新生成缓存",
+      "rec": "系统自动重建",
+      "path": "~/Library/Caches/com.apple.SwiftUI.Drag*",
+      "level": "safe",
+      "grp": "general"
+    },
+    {
+      "name": "桌面软件更新包缓存",
+      "what": "各桌面客户端（ZCode、Qoder、DeepSeek 等）下载好的新版本安装包缓存",
+      "whatif": "若更新尚未安装完成，需重新下载安装包；已安装版本不受影响",
+      "rec": "下次启动更新器时自动重新下载",
+      "path": "~/Library/Caches/*-updater",
+      "level": "safe",
+      "grp": "general"
     }
   ]
 }

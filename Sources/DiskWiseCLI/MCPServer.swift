@@ -65,6 +65,15 @@ struct AccessStatus: Encodable {
     let needAdminDirs: Int
     let settingsURL: String
     let nextStep: String
+    /// 本次扫描结果是否因权限而不完整——为 true 时调用方必须把「哪里没扫到」转告用户
+    let partial: Bool
+    /// 权限受阻的具体目录路径示例（最多 100 条）；总数见 unreadablePathCount
+    let unreadablePaths: [String]
+    let unreadablePathCount: Int
+    /// 本次扫描是否自动为你打开了系统授权设置页
+    let settingsOpened: Bool
+    /// 是否发起了授权请求（含之前已打开过而跳过重复弹窗的情况）
+    let authRequested: Bool
 
     enum CodingKeys: String, CodingKey {
         case hasFullDiskAccess = "has_full_disk_access"
@@ -72,7 +81,14 @@ struct AccessStatus: Encodable {
         case needAdminDirs = "need_admin_dirs"
         case settingsURL = "settings_url"
         case nextStep = "next_step"
+        case partial
+        case unreadablePaths = "unreadable_paths"
+        case unreadablePathCount = "unreadable_path_count"
+        case settingsOpened = "settings_opened"
+        case authRequested = "auth_requested"
     }
+
+    var isBlocked: Bool { needFullDiskAccessDirs > 0 || needAdminDirs > 0 }
 }
 
 /// 整盘账里的一块：有名字、有字节、说明它是什么、能不能删。
@@ -174,11 +190,18 @@ enum MCPServer {
                     + "scan_unused AND scan_disk AND scan_project_assets, then present the combined "
                     + "recommendation. Never report an item as deletable unless its recommend is 'safe' "
                     + "or 'review' — 'blocked' items need a human action, and 'keep' items must stay. "
-                    + "If a scan reports unreadable directories, call open_access_settings to open "
-                    + "System Settings › Privacy & Security › Full Disk Access; the user must enable "
-                    + "DiskWise there and the MCP server must be restarted before re-scanning. "
-                    + "Use explain_path, plan_cleanup, then execute_cleanup (Trash only, undoable) to "
-                    + "actually free space. Always show the plan summary and get consent before execute_cleanup.",
+                    + "Every scan reports permission gaps in access: when unreadable folders are hit, "
+                    + "scans automatically open Full Disk Access settings (unless request_access=false) "
+                    + "AND list the exact unreadable paths — you MUST relay those unscanned paths to the user, "
+                    + "never present partial numbers as complete. After enabling Full Disk Access (for DiskWise "
+                    + "and the host client app if applicable), the MCP server MUST be restarted before re-scanning. "
+                    + "Use scan_path to inspect ANY arbitrary folder: children ranked by size, largest files, "
+                    + "and bytes newly created in 7/14/30 days. "
+                    + "Use explain_path, plan_cleanup, then execute_cleanup (Trash only, undoable) to remove items. "
+                    + "execute_cleanup moves items to Trash — space is only reclaimed AFTER the Trash is emptied. "
+                    + "Always show the plan summary and get consent before execute_cleanup. For paths refused "
+                    + "as unknown_to_knowledge_base that the user explicitly approved, call plan_cleanup with "
+                    + "user_approved=true so cleanup stays inside DiskWise's audited, undoable pipeline.",
             ])
         case "notifications/initialized", "initialized":
             // 到这里说明它带了 id（不合规但无害）：按通知处理，不回包
@@ -242,36 +265,69 @@ enum MCPServer {
         }
         let pathProp = ["type": "string",
                         "description": "Absolute path; ~ and $HOME are expanded"] as [String: Any]
+        let reqAccessProp: [String: Any] = [
+            "type": "boolean",
+            "description": "Default true: when unreadable (Full Disk Access-blocked) folders are encountered "
+                + "during the scan, automatically open System Settings › Full Disk Access to request the grant "
+                + "(at most once per 10 minutes per process so repeated tool calls do not spam windows). "
+                + "Either way, results always state explicitly which paths could NOT be scanned. "
+                + "Set false only if the user asked not to open settings windows.",
+        ]
+        let forceAccessProp: [String: Any] = [
+            "type": "boolean",
+            "description": "Default false. With request_access=true, bypass the 10-minute anti-spam cooldown and "
+                + "open the Full Disk Access settings page again right now.",
+        ]
         return [
             tool("disk_overview",
                  "WHERE SPACE GOES: measure the whole volume's top-level locations (home folders, "
                  + "system roots) and report how much was measured vs not, plus the APFS volume split "
                  + "(data / sealed system / VM / boot). Read-only, touches nothing. This is the right "
                  + "tool for 'why is my disk full'. For 'what can I delete' use scan_disk instead. "
-                 + "When it reports unreadable directories, call open_access_settings — those sizes "
-                 + "are undercounts until the user grants Full Disk Access.",
-                 props: [:], required: []),
+                 + "If permission-blocked directories are hit during scanning, it requests access "
+                 + "(opens Full Disk Access settings) AND lists the exact unscanned paths in access.unreadable_paths. "
+                 + "For arbitrary folder drill-down, largest files or recent growth, use scan_path.",
+                 props: [
+                     "request_access": reqAccessProp,
+                     "force_request_access": forceAccessProp,
+                 ], required: []),
+            tool("scan_path",
+                 "SCAN ANY PATH (read-only, works outside the cleanup whitelist): measure ANY file or folder "
+                 + "you give it — /opt, /usr/local, ~/Library/Containers, a project's subfolder, anything. "
+                 + "In ONE pass it returns: (1) immediate children ranked by physical size (subtrees summed, "
+                 + "no double counting); (2) largest files anywhere inside (top_files, default 20); "
+                 + "(3) bytes NEWLY CREATED in the last 7/14/30 days (APFS birthtime — answers 'what grew "
+                 + "recently', plus which child folders grew most); (4) bytes modified in 7/14/30 days. "
+                 + "Use it to drill down from disk_overview locations (e.g. '~/Library' -> Containers -> "
+                 + "com.iqiyi.player) instead of writing your own script. Always carries access: unreadable "
+                 + "directories are reported explicitly and trigger an access request by default.",
+                 props: [
+                     "path": pathProp,
+                     "limit": ["type": "integer", "description": "Max child entries listed in text (default 40; structured has all children above threshold)"],
+                     "top_files": ["type": "integer", "description": "How many of the largest files to report (default 20; 0 disables)"],
+                     "request_access": reqAccessProp,
+                     "force_request_access": forceAccessProp,
+                 ], required: ["path"]),
             tool("open_access_settings",
                  "Opens System Settings › Privacy & Security › Full Disk Access so the user can "
-                 + "grant DiskWise access to protected folders (Safari, MobileSync, CloudDocs, other "
-                 + "users' data). macOS forbids an app granting itself access — a human must toggle "
-                 + "it. After enabling, the MCP server must be QUIT AND REOPENED for the grant to "
-                 + "take effect, then re-run disk_overview. Call this when disk_overview reports "
-                 + "unreadable directories. Opens a settings window; changes nothing on disk.",
+                 + "grant access to protected folders. macOS forbids an app granting itself access — "
+                 + "a human must toggle it. If this MCP was launched by a client app (e.g. WorkBuddy), "
+                 + "macOS may attribute TCC permission to that client process, so enable Full Disk Access "
+                 + "for BOTH DiskWise and the host client app. After enabling, this MCP server must be "
+                 + "QUIT AND REOPENED before the grant takes effect. Opens a settings window; touches nothing on disk.",
                  props: [:], required: [],
                  annotations: ["readOnlyHint": false, "openWorldHint": true]),
             tool("scan_disk",
                  "CLEANUP LIST ONLY — NOT a whole-disk accounting. Lists cache/developer locations "
                  + "the knowledge base knows how to remove, plus signature-discovered engine caches. "
                  + "Its total is far smaller than used disk space by design; use disk_overview for "
-                 + "where space goes. Each item carries a source field (knowledge_base | signature). "
-                 + "signature-discovered engine caches (hub-layout model repositories like HuggingFace, "
-                 + "loose model weights, updater download caches). Every item carries a source field "
-                 + "(knowledge_base | signature); signature items are redo-tier and agent-untouchable. "
-                 + "Read-only. Categories: all | dev | ai_models | apps. min_bytes filters small entries (decimal).",
+                 + "where space goes (and scan_path to inspect any arbitrary folder). Read-only. "
+                 + "Always reports permission gaps in access (and requests access by default when blocked).",
                  props: [
                      "category": ["type": "string", "enum": ["all", "dev", "ai_models", "apps"]] as [String: Any],
                      "min_bytes": ["type": "integer", "description": "Minimum size in bytes (decimal), e.g. 100000000"] as [String: Any],
+                     "request_access": reqAccessProp,
+                     "force_request_access": forceAccessProp,
                  ], required: []),
             tool("scan_project_assets",
                  "REGENERABLE ASSETS HIDDEN INSIDE PROJECTS — the piece scan_disk CANNOT see. "
@@ -291,6 +347,8 @@ enum MCPServer {
                                "description": "Absolute directories to scan; default home top-level"] as [String: Any],
                      "min_bytes": ["type": "integer", "description": "Minimum asset size in bytes (decimal), default 100000000"] as [String: Any],
                      "stale_days": ["type": "integer", "description": "Only assets untouched for at least this many days; default 0 (all)"] as [String: Any],
+                     "request_access": reqAccessProp,
+                     "force_request_access": forceAccessProp,
                  ], required: []),
             tool("scan_unused",
                  "WHAT YOU PROBABLY NO LONGER NEED — the layer the other tools miss. Finds "
@@ -312,6 +370,8 @@ enum MCPServer {
                                "description": "Absolute dirs to inspect instead of the default home top level"] as [String: Any],
                      "min_bytes": ["type": "integer", "description": "Minimum item size in bytes (decimal), default 200000000"] as [String: Any],
                      "stale_days": ["type": "integer", "description": "How long 'unused' means, default 90 days"] as [String: Any],
+                     "request_access": reqAccessProp,
+                     "force_request_access": forceAccessProp,
                  ], required: []),
             tool("explain_path",
                  "Explain one path: what it is, what happens if deleted, how to restore, and whether the "
@@ -320,13 +380,26 @@ enum MCPServer {
             tool("plan_cleanup",
                  "Draw up a cleanup plan for the given paths. Touches NOTHING — returns plan_id, per-item "
                  + "sizes/tiers and refusals. ALWAYS show the summary to the user and get explicit consent "
-                 + "before calling execute_cleanup. Plans expire after 10 minutes; re-plan if expired.",
-                 props: ["paths": ["type": "array", "items": ["type": "string"]] as [String: Any]],
+                 + "before calling execute_cleanup. Plans expire after 10 minutes; re-plan if expired. "
+                 + "If paths are refused as unknown_to_knowledge_base / not_a_known_location but the user "
+                 + "HAS explicitly approved cleaning them, re-call with user_approved=true so it goes "
+                 + "through DiskWise's audited/undoable Trash pipeline instead of external shell tools.",
+                 props: [
+                     "paths": ["type": "array", "items": ["type": "string"]] as [String: Any],
+                     "user_approved": ["type": "boolean", "description":
+                         "Default false (agent-safe strict mode). Set true ONLY after the user explicitly "
+                         + "confirmed THIS cleanup in conversation. Equivalent to --i-am-human: allows "
+                         + "unknown_to_knowledge_base and sub-paths of known locations; still refuses "
+                         + "risky/may_lose_data, protected paths, symlinks and out-of-scope system dirs."] as [String: Any],
+                 ],
                  required: ["paths"]),
             tool("execute_cleanup",
                  "Execute a plan by id: moves the planned items to the Trash (the ONLY removal path — "
-                 + "nothing is ever permanently deleted) and records an undoable operation. Every item is "
-                 + "re-validated at execution time.",
+                 + "nothing is ever permanently deleted) and records an undoable operation. IMPORTANT: "
+                 + "moving to Trash does NOT free disk space — total_bytes is the size moved, not space "
+                 + "reclaimed. The user must empty the Trash (in Finder) to actually free it. Every item "
+                 + "is re-validated at execution time. Permission failures return reason=permission_denied "
+                 + "with next_step; container failures include suggested_subpaths to retry.",
                  props: ["plan_id": ["type": "string"] as [String: Any]],
                  required: ["plan_id"],
                  annotations: ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": false,
@@ -370,7 +443,8 @@ enum MCPServer {
     /// 整盘扫描：把 App 总览页那套「每个顶层目录单独量」的口径搬到 CLI。
     /// 并发只开 6 路——跟 Core 的 dirLevel 一样，多了会跟主流程抢线程；
     /// 而且这里每个目标都是一整棵子树，并发太高只会把磁盘 IO 打满。
-    static func wholeDiskOverview() async -> WholeDiskOverview {
+    static func wholeDiskOverview(requestAccess: Bool = true,
+                                  forceRequestAccess: Bool = false) async -> WholeDiskOverview {
         let scope = ScanScope.effective
         let home = homePath()
         var targets: [(name: String, path: String)] = []
@@ -507,10 +581,14 @@ enum MCPServer {
             "To see WHAT CAN BE DELETED, call scan_disk — it lists only cleanup locations the knowledge base knows about.",
             "IMPORTANT: scan_disk misses regenerable assets INSIDE projects (model weights, node_modules, .venv, build outputs) — often the biggest removable space on a dev machine. ALWAYS also call scan_project_assets for a complete cleanup picture; it deduplicates hard-linked model blocks and reports staleness.",
         ]
-        let access = accessStatus(for: locations)
-        if locations.contains(where: \.unreadable) {
+        let fdaPaths = Array(Set(reports.flatMap { $0.scan.needFullDiskAccess })).sorted()
+        let adminPaths = Array(Set(reports.flatMap { $0.scan.needAdmin })).sorted()
+        let access = makeAccessStatus(fdaPaths: fdaPaths, adminPaths: adminPaths,
+                                      requestAccess: requestAccess, forceRequest: forceRequestAccess)
+        if access.isBlocked {
             notes.append("\(access.needFullDiskAccessDirs) directory(ies) need Full Disk Access and "
                 + "\(access.needAdminDirs) need admin/root; their sizes are lower bounds. "
+                + "access.partial is true and access.unreadable_paths lists the unscanned locations. "
                 + "Sizes here are undercounts until access is granted — see access.next_step.")
         }
         if split == nil {
@@ -544,29 +622,119 @@ enum MCPServer {
         return NSWorkspace.shared.open(url)
     }
 
-    /// 从扫描结果算出授权状态。needFullDiskAccess/needAdmin 是**目录个数**，不是字节——
-    /// 读不到的目录没有字节数，所以只报「有几处」，绝不假装一个骗人的体积。
-    static func accessStatus(for locations: [WholeDiskLocation]) -> AccessStatus {
-        let fda = locations.reduce(0) { $0 + $1.needFullDiskAccess }
-        let admin = locations.reduce(0) { $0 + $1.needAdmin }
+    /// 进程内最近一次自动打开授权页的时间：防止 agent 一轮连调 5 个扫描工具连弹 5 个设置窗口。
+    static var lastAutoAccessSettingsAt: Date? = nil
+    static let autoAccessCooldownSeconds: TimeInterval = 600
+
+    /// 根据扫描中实际碰到的权限受阻路径构造 AccessStatus，并按需当场请求授权（打开 FDA 设置页）。
+    /// 读不到的目录没有字节数，只报准确的路径与个数，绝不编体积。
+    static func makeAccessStatus(fdaPaths rawFDA: [String], adminPaths rawAdmin: [String],
+                                 requestAccess: Bool = true,
+                                 forceRequest: Bool = false) -> AccessStatus {
+        let fdaList = Array(Set(rawFDA)).sorted()
+        let adminList = Array(Set(rawAdmin)).sorted()
+        let fda = fdaList.count
+        let admin = adminList.count
         let granted = fullDiskAccessGranted()
+        let allPaths = Array(Set(fdaList + adminList)).sorted()
+        var settingsOpened = false
+        var authRequested = false
+        var promptNote = ""
+
+        if fda > 0 {
+            if requestAccess {
+                authRequested = true
+                let now = Date()
+                let cooledOut: Bool
+                if forceRequest {
+                    cooledOut = false
+                } else if let last = lastAutoAccessSettingsAt {
+                    cooledOut = now.timeIntervalSince(last) < autoAccessCooldownSeconds
+                } else {
+                    cooledOut = false
+                }
+                if cooledOut {
+                    promptNote = "Settings page was already opened earlier in this MCP session (within 10 min), "
+                        + "so it was not opened again. Pass force_request_access=true (or call open_access_settings) to open it again now. "
+                } else {
+                    settingsOpened = openFullDiskAccessSettings()
+                    if settingsOpened { lastAutoAccessSettingsAt = Date() }
+                    promptNote = settingsOpened
+                        ? "ACTION TAKEN: opened System Settings › Privacy & Security › Full Disk Access for the user. "
+                        : "Attempted to open System Settings › Full Disk Access but could not bring it up from this process. "
+                }
+            } else {
+                promptNote = "Auto-open of settings is disabled (request_access=false). "
+            }
+        }
+
         var step: String
         if fda == 0 && admin == 0 {
             step = "No permission blockers — all scanned directories were readable."
-        } else if granted {
-            step = "Full Disk Access is already on, but \(fda) directory(ies) still need it and "
-                + "\(admin) need admin/root. The already-on grant may not have reached this "
-                + "process yet: quit and reopen DiskWise, then re-run disk_overview."
         } else {
-            step = "Call open_access_settings to open System Settings › Privacy & Security › "
-                + "Full Disk Access, turn on DiskWise, then QUIT AND REOPEN the DiskWise MCP "
-                + "server (macOS applies the grant only to newly launched processes), and "
-                + "re-run disk_overview. The \(admin) admin/root-only directory(ies) are system "
-                + "or another user's data — not removable, and not fixable by this grant."
+            var parts: [String] = [promptNote]
+            if fda > 0 {
+                if granted {
+                    parts.append("Full Disk Access is already ON for DiskWise, yet \(fda) folder(s) are still unreadable. "
+                        + "Either this MCP process has not restarted since the grant, or macOS attributes TCC permission "
+                        + "to the host app that launched this MCP (e.g. WorkBuddy). Enable Full Disk Access for BOTH "
+                        + "DiskWise and that host app, then QUIT AND REOPEN this MCP server and re-run the scan.")
+                } else {
+                    parts.append("Tell the user to turn on Full Disk Access for DiskWise in the opened settings page "
+                        + "(if launched via a client app like WorkBuddy, ALSO enable it for that client app — macOS may "
+                        + "attribute permission to the host). Then QUIT AND REOPEN this MCP server (macOS grants TCC "
+                        + "only to newly launched processes) and re-run the scan.")
+                }
+            }
+            if admin > 0 {
+                parts.append("The \(admin) admin/root-only folder(s) CANNOT be unlocked by Full Disk Access alone "
+                    + "(they are owned by root/another user). Do NOT claim to have measured them. To measure them, "
+                    + "ask the user to run `sudo du -shx \"<path>\"` in a terminal, or leave them listed as unmeasured.")
+            }
+            step = parts.joined(separator: " ")
         }
         return AccessStatus(hasFullDiskAccess: granted, needFullDiskAccessDirs: fda,
                             needAdminDirs: admin, settingsURL: fullDiskAccessSettingsURL,
-                            nextStep: step)
+                            nextStep: step, partial: fda > 0 || admin > 0,
+                            unreadablePaths: Array(allPaths.prefix(100)),
+                            unreadablePathCount: allPaths.count,
+                            settingsOpened: settingsOpened, authRequested: authRequested)
+    }
+
+    /// 把一组混合的权限受阻路径按当前探测结果分成 EPERM（需 FDA）与 EACCES（需管理员）两组。
+    static func classifyBlockedPaths(_ paths: [String]) -> (fda: [String], admin: [String]) {
+        var fda: [String] = [], admin: [String] = []
+        for p in Set(paths) {
+            let err = probeErrno(p)
+            if err == EACCES { admin.append(p) } else { fda.append(p) }
+        }
+        return (fda.sorted(), admin.sorted())
+    }
+
+    /// 所有扫描工具文本开头的统一权限提示块：必须让人一眼看见「哪些没扫到」，不能只藏在 JSON 里。
+    static func accessWarningLines(_ a: AccessStatus, extraUnreadableTargets: [String] = []) -> [String] {
+        guard a.isBlocked || !extraUnreadableTargets.isEmpty else {
+            return ["Access check: all scanned directories were readable (Full Disk Access granted: \(a.hasFullDiskAccess))."]
+        }
+        var lines: [String] = []
+        lines.append("⚠ INCOMPLETE RESULT — SOME LOCATIONS COULD NOT BE SCANNED:")
+        if a.needFullDiskAccessDirs > 0 || a.needAdminDirs > 0 {
+            lines.append("  \(a.needFullDiskAccessDirs) director(ies) blocked by Full Disk Access, "
+                + "\(a.needAdminDirs) need admin/root. Full Disk Access granted on this process: \(a.hasFullDiskAccess).")
+        }
+        if !extraUnreadableTargets.isEmpty {
+            lines.append("  Known cleanup locations skipped entirely due to unreadability (\(extraUnreadableTargets.count)): "
+                + extraUnreadableTargets.prefix(10).joined(separator: ", "))
+        }
+        let shown = Array(a.unreadablePaths.prefix(20))
+        if !shown.isEmpty {
+            lines.append("  Unscanned paths (first \(shown.count) of \(a.unreadablePathCount); structured access.unreadable_paths holds up to 100, scan_path report.need_full_disk_access_paths / need_admin_paths hold all):")
+            for p in shown { lines.append("    · \(p)") }
+        }
+        lines.append("  Sizes/entries below are LOWER BOUNDS — they do NOT include those unreadable paths.")
+        lines.append("  " + a.nextStep)
+        lines.append("")
+        return lines
     }
 
     static func dispatch(name: String, arguments: [String: Any]) async -> (ToolOut, Bool) {
@@ -576,25 +744,32 @@ enum MCPServer {
             let minBytes = (arguments["min_bytes"] as? NSNumber)?.int64Value ?? 100_000_000
             let staleDays = (arguments["stale_days"] as? NSNumber)?.intValue ?? 0
             let report = RegenAssetScanner.scan(roots: roots, minBytes: minBytes, staleDays: staleDays)
-            var lines = ["REGENERABLE PROJECT ASSETS (invisible to scan_disk's cache whitelist): "
-                + "\(report.assetCount) asset roots, \(human(report.totalBytes)) deduplicated."]
+            let blocked = classifyBlockedPaths(report.unreadablePaths)
+            let access = makeAccessStatus(fdaPaths: blocked.fda, adminPaths: blocked.admin,
+                                          requestAccess: argBool(arguments, "request_access", default: true),
+                                          forceRequest: argBool(arguments, "force_request_access", default: false))
+            var lines = accessWarningLines(access)
+            lines.append("REGENERABLE PROJECT ASSETS (invisible to scan_disk's cache whitelist): "
+                + "\(report.assetCount) non-overlapping asset roots, \(human(report.totalBytes)) physical bytes total.")
             if report.assets.isEmpty {
                 lines.append("None found at or above the size threshold. Try a smaller min_bytes.")
             } else {
                 lines.append("")
-                lines.append("SIZE       AGE      KIND           PATH  (delete the whole root to reclaim space)")
+                lines.append("SIZE (physical)  AGE     KIND           PATH  (roots do NOT overlap)")
                 for a in report.assets.prefix(40) {
-                    lines.append("  \(human(a.bytes))  \(String(a.staleDays).padding(toLength: 4, withPad: " ", startingAt: 0))d  "
+                    lines.append("  \(human(a.bytes).padding(toLength: 14, withPad: " ", startingAt: 0))  \(String(a.staleDays).padding(toLength: 4, withPad: " ", startingAt: 0))d  "
                         + "\(a.kind.padding(toLength: 14, withPad: " ", startingAt: 0)) \(a.path)")
                 }
-                if report.assets.count > 40 { lines.append("  ... and \(report.assets.count - 40) more (see structured.assets)") }
+                if report.assets.count > 40 { lines.append("  ... and \(report.assets.count - 40) more (see structured.report.assets)") }
             }
             lines.append("")
             lines.append("Deleting these does NOT touch source code — they are re-downloaded/rebuilt. "
-                + "Call plan_cleanup with the chosen asset paths (never delete only snapshots of a "
-                + "hard-linked hub). To focus on genuinely old ones, pass stale_days (e.g. 90).")
+                + "Many are not in the cache knowledge base: show the user which ones you want to clean, "
+                + "and after they explicitly agree call plan_cleanup with those paths and user_approved=true. "
+                + "Do not delete only snapshots of a hard-linked hub; pass whole roots. "
+                + "Tip: pass stale_days (e.g. 30) to skip build folders just rebuilt today.")
             return (ToolOut(text: lines.joined(separator: "\n"),
-                            structured: ["report": structify(report)]), false)
+                            structured: ["report": structify(report), "access": structify(access)]), false)
 
         case "scan_unused":
             let roots = arguments["roots"] as? [String]
@@ -602,8 +777,13 @@ enum MCPServer {
             let staleDays = (arguments["stale_days"] as? NSNumber)?.intValue ?? 90
             let report = await AdviceScanner.scan(roots: roots, minBytes: minBytes,
                                                   staleDays: staleDays)
+            let blocked = classifyBlockedPaths(report.unreadablePaths)
+            let access = makeAccessStatus(fdaPaths: blocked.fda, adminPaths: blocked.admin,
+                                          requestAccess: argBool(arguments, "request_access", default: true),
+                                          forceRequest: argBool(arguments, "force_request_access", default: false))
             let t = report.totals
-            var lines = ["UNUSED CANDIDATES — recommendations only, nothing was deleted."]
+            var lines = accessWarningLines(access)
+            lines.append("UNUSED CANDIDATES — recommendations only, nothing was deleted.")
             lines.append("Delete now (lose nothing): \(human(t["safe_now_bytes"] ?? 0)) · "
                 + "Look first (holds data): \(human(t["review_bytes"] ?? 0)) · "
                 + "Blocked: \(human(t["blocked_bytes"] ?? 0)) · "
@@ -614,7 +794,7 @@ enum MCPServer {
                 ("safe", "DELETE NOW — nothing is lost"),
                 ("review", "LOOK BEFORE DELETING — these hold data, not just cache"),
                 ("blocked", "BLOCKED — cannot be removed (reason + what a person can do)"),
-                ("keep", "KEEP — still in use or too new"),
+                ("keep", "KEEP — still in use, new, or last-open unknown (e.g. apps with only file_mtime)"),
             ]
             for (verdict, title) in groups {
                 let rows = report.items.filter { $0.recommend == verdict }
@@ -622,7 +802,16 @@ enum MCPServer {
                 lines.append("")
                 lines.append("\(title):")
                 for i in rows.prefix(20) {
-                    let age = i.staleDays >= 0 ? "\(i.staleDays)d" : "?"
+                    let age: String
+                    if i.staleDays < 0 {
+                        age = "? (basis unknown)"
+                    } else if i.staleBasis == "last_used_date" {
+                        age = "\(i.staleDays)d [last_used]"
+                    } else if i.kind == "unused_app" {
+                        age = "\(i.staleDays)d [\(i.staleBasis): install/update age, NOT last-open]"
+                    } else {
+                        age = "\(i.staleDays)d [\(i.staleBasis)]"
+                    }
                     let sparse = i.logicalBytes > 0 && i.physicalBytes * 2 < i.logicalBytes
                         ? " (sparse: reports \(human(i.logicalBytes)))" : ""
                     lines.append("  \(human(i.physicalBytes))  \(age)  \(i.kind)  \(i.path)\(sparse)")
@@ -630,45 +819,52 @@ enum MCPServer {
                         lines.append("      why: \(i.blockedReason) — \(i.userAction ?? "")")
                     }
                 }
-                if rows.count > 20 { lines.append("  ... and \(rows.count - 20) more (see structured.items)") }
+                if rows.count > 20 { lines.append("  ... and \(rows.count - 20) more (see structured.report.items)") }
             }
             lines.append("")
             lines.append("Next steps:")
             for a in report.topActions { lines.append("  · \(a)") }
             lines.append("")
-            lines.append("Ages are computed from the basis named on each item (file_mtime, "
-                + "container_date for backups/snapshots, last_used_date for apps). Use plan_cleanup "
-                + "with the paths you decide on; this tool never deletes.")
+            lines.append("Never call an app 'unused for Nd' unless its age basis is last_used_date — "
+                + "file_mtime only measures when its bundle was last installed/updated. "
+                + "Use plan_cleanup with the paths you decide on (user_approved=true after explicit "
+                + "user consent for non-knowledge-base paths); this tool never deletes.")
             return (ToolOut(text: lines.joined(separator: "\n"),
-                            structured: ["report": structify(report)]), false)
+                            structured: ["report": structify(report), "access": structify(access)]), false)
 
         case "open_access_settings":
             let opened = openFullDiskAccessSettings()
+            if opened { lastAutoAccessSettingsAt = Date() }
             let text = opened
                 ? "Opened System Settings › Privacy & Security › Full Disk Access. "
-                    + "Turn on DiskWise, then QUIT AND REOPEN this MCP server so the grant "
-                    + "reaches the process, then re-run disk_overview to re-measure."
+                    + "Turn on DiskWise AND — if this MCP is launched by a client app such as WorkBuddy — "
+                    + "turn on Full Disk Access for that client app too (macOS may attribute TCC permission "
+                    + "to the host process). Then QUIT AND REOPEN this MCP server so the grant reaches a "
+                    + "fresh process, then re-run the scan."
                 : "Could not open System Settings from this process. Open it manually: "
-                    + "\(fullDiskAccessSettingsURL) — turn on DiskWise, restart this MCP server, "
-                    + "and re-run disk_overview."
+                    + "\(fullDiskAccessSettingsURL) — turn on DiskWise (and the host client app if applicable), "
+                    + "restart this MCP server, and re-run the scan."
             return (ToolOut(text: text, structured: [
                 "opened": opened,
                 "settings_url": fullDiskAccessSettingsURL,
-                "next_step": "Enable DiskWise, restart the MCP server, re-run disk_overview.",
+                "next_step": "Enable Full Disk Access for DiskWise (and the host client app if applicable), then quit and reopen the MCP server and re-run.",
             ]), !opened)
 
         case "disk_overview":
-            let o = await wholeDiskOverview()
+            let o = await wholeDiskOverview(
+                requestAccess: argBool(arguments, "request_access", default: true),
+                forceRequestAccess: argBool(arguments, "force_request_access", default: false))
             let cov = o.coverage
-            let used = cov["used_physical"] ?? 0
-            let accounted = cov["accounted"] ?? 0
-            var lines = ["Whole-disk accounting (scope \(o.scope)): \(human(used)) physically used. "
-                + "Every byte is accounted for in \(o.buckets.count) buckets below "
-                + "(sum = \(human(accounted)), nothing left unmeasured)."]
+            let used: Int64 = cov["used_physical"] ?? 0
+            let accounted: Int64 = cov["accounted"] ?? 0
+            var lines: [String] = accessWarningLines(o.access)
+            lines.append("Whole-disk accounting (scope \(o.scope)): \(human(used)) physically used. "
+                + "Every measured byte is accounted for in \(o.buckets.count) buckets below "
+                + "(sum = \(human(accounted)); user-data sizes are lower bounds if access.partial is true).")
             lines.append("")
             lines.append("WHERE THE SPACE GOES (ALL of it, with delete permission):")
             for b in o.buckets {
-                let pct = used > 0 ? Int(Double(b.bytes) / Double(used) * 100) : 0
+                let pct: Int = used > 0 ? Int((Double(b.bytes) / Double(used)) * 100.0) : 0
                 let yesNo = b.removable ? "HAS REMOVABLE PARTS — see scan_disk" : "SYSTEM — never delete"
                 lines.append("  \(human(b.bytes))  \(pct)%  [\(yesNo)]  \(b.name)")
             }
@@ -695,31 +891,100 @@ enum MCPServer {
                 + "safe / review / keep / blocked, so the advice covers more than caches.")
             // 扫不到就必须当场给出口，不能只说「读不全」。这是调用方（Agent）最容易
             // 漏掉、也是用户最容易以为「盘上有黑洞」的地方。
-            if o.access.needFullDiskAccessDirs > 0 || o.access.needAdminDirs > 0 {
+            if o.access.isBlocked {
                 lines.append("")
-                lines.append("⚠ UNREADABLE DIRECTORIES — numbers above are LOWER BOUNDS:")
-                lines.append("  \(o.access.needFullDiskAccessDirs) dir(s) need Full Disk Access, "
-                    + "\(o.access.needAdminDirs) need admin/root. Currently granted: "
-                    + "\(o.access.hasFullDiskAccess).")
-                lines.append("  FIX: \(o.access.nextStep)")
-                lines.append("  Call open_access_settings to open the page automatically.")
+                lines.append("REMINDER: \(o.access.needFullDiskAccessDirs) dir(s) need Full Disk Access and "
+                    + "\(o.access.needAdminDirs) need admin/root — these were NOT measured and are excluded "
+                    + "from the numbers above (listed in access.unreadable_paths). Tell the user explicitly.")
             }
             return (ToolOut(text: lines.joined(separator: "\n"),
-                            structured: ["overview": structify(o)]), false)
+                            structured: ["overview": structify(o), "access": structify(o.access)]), false)
+
+        case "scan_path":
+            guard let rawPath = arguments["path"] as? String, !rawPath.isEmpty else {
+                return (ToolOut(text: "scan_path requires a non-empty 'path'", structured: ["error": "invalid_params"]), true)
+            }
+            let limit = max(1, (arguments["limit"] as? NSNumber)?.intValue ?? 40)
+            let topFiles = max(0, (arguments["top_files"] as? NSNumber)?.intValue ?? 20)
+            let report = PathExplorer.scan(path: rawPath, topFilesLimit: topFiles)
+            let access = makeAccessStatus(fdaPaths: report.needFullDiskAccessPaths,
+                                          adminPaths: report.needAdminPaths,
+                                          requestAccess: argBool(arguments, "request_access", default: true),
+                                          forceRequest: argBool(arguments, "force_request_access", default: false))
+            var lines = accessWarningLines(access)
+            if !report.exists {
+                lines.append("Path does not exist: \(report.path)")
+                return (ToolOut(text: lines.joined(separator: "\n"),
+                                structured: ["report": structify(report), "access": structify(access)]), true)
+            }
+            lines.append("SCAN RESULT for \(report.path): \(human(report.bytes)) physical bytes"
+                + " (\(human(report.logicalBytes)) logical) · \(report.files) files"
+                + (report.partial ? " · PARTIAL (see unreadable paths above)" : ""))
+            lines.append("")
+
+            // 近期增长（最能回答「最近 80G 涨在哪」）
+            lines.append("NEWLY CREATED (APFS birthtime, physical bytes):")
+            lines.append("  last 7d: \(human(report.created7dBytes)) · last 14d: \(human(report.created14dBytes)) · last 30d: \(human(report.created30dBytes))")
+            lines.append("  (for comparison, by last-modified time incl. rewrites: 7d \(human(report.modified7dBytes)) · 14d \(human(report.modified14dBytes)) · 30d \(human(report.modified30dBytes)))")
+            for (title, list) in [("Top locations by NEW bytes in 7d", report.topCreated7d),
+                                  ("Top locations by NEW bytes in 14d", report.topCreated14d),
+                                  ("Top locations by NEW bytes in 30d", report.topCreated30d)] {
+                let nonZero = list.filter { $0.createdBytes > 0 }
+                if !nonZero.isEmpty {
+                    lines.append("  \(title):")
+                    for g in nonZero.prefix(10) {
+                        lines.append("    +\(human(g.createdBytes)) (\(g.createdFiles) files)  \(g.path)")
+                    }
+                }
+            }
+
+            lines.append("")
+            lines.append("DIRECT CHILDREN (ranked by physical size, non-overlapping; showing \(min(limit, report.children.count)) of \(report.children.count)):")
+            for c in report.children.prefix(limit) {
+                let kindTag = c.isDir ? "dir " : "file"
+                let un = c.unreadable ? " [partially unreadable — lower bound]" : ""
+                lines.append("  \(human(c.bytes).padding(toLength: 10, withPad: " ", startingAt: 0))  \(kindTag)  \(c.path)\(un)")
+            }
+            if report.children.isEmpty && !report.isDir {
+                lines.append("  (target is a single file)")
+            }
+
+            if !report.largestFiles.isEmpty {
+                lines.append("")
+                lines.append("LARGEST FILES inside this folder (\(report.largestFiles.count)):")
+                for f in report.largestFiles {
+                    lines.append("  \(human(f.bytes).padding(toLength: 10, withPad: " ", startingAt: 0))  modified \(f.modifiedDays)d ago · created \(f.createdDays)d ago  \(f.path)")
+                }
+            }
+            lines.append("")
+            lines.append("Drill into any child with scan_path; check removability with explain_path; "
+                + "clean with plan_cleanup -> execute_cleanup (then empty Trash to free space).")
+            return (ToolOut(text: lines.joined(separator: "\n"),
+                            structured: ["report": structify(report), "access": structify(access)]), false)
 
         case "scan_disk":
             let category = (arguments["category"] as? String).flatMap(AgentCategory.init(rawValue:)) ?? .all
             let minBytes = (arguments["min_bytes"] as? NSNumber)?.int64Value ?? 0
-            let items = await agentScan(category: category, minBytes: minBytes)
+            let summary = await agentScanReport(category: category, minBytes: minBytes)
+            let items = summary.items
+            let access = makeAccessStatus(fdaPaths: summary.needFullDiskAccessPaths,
+                                          adminPaths: summary.needAdminPaths,
+                                          requestAccess: argBool(arguments, "request_access", default: true),
+                                          forceRequest: argBool(arguments, "force_request_access", default: false))
             let trashable = items.filter(\.agentMayTrash)
             let total = contentsUnionSize(trashable.map { ($0.path, $0.bytes) })
+            var text = accessWarningLines(access, extraUnreadableTargets: summary.unreadableTargets).joined(separator: "\n")
             // 这句话必须留在返回文本里：模型看到「25 GB」很容易当成整块盘的用量。
-            let text = "CLEANUP LIST ONLY — locations the knowledge base knows how to remove, "
-                + "NOT a whole-disk accounting (use disk_overview for where space goes).\n"
+            text += "CLEANUP LIST ONLY — locations the knowledge base knows how to remove, "
+                + "NOT a whole-disk accounting (use disk_overview or scan_path for where space goes).\n"
                 + "\(items.count) known locations found; agent may trash \(trashable.count) "
                 + "of them (\(human(total)) total, nested paths counted once). "
                 + "Use plan_cleanup with chosen paths."
-            return (ToolOut(text: text, structured: structify(items)), false)
+            return (ToolOut(text: text, structured: [
+                "items": structifyArray(items),
+                "access": structify(access),
+                "unreadable_targets": summary.unreadableTargets,
+            ]), false)
 
         case "explain_path":
             guard let path = arguments["path"] as? String, !path.isEmpty else {
@@ -735,23 +1000,58 @@ enum MCPServer {
 
         case "plan_cleanup":
             let paths = arguments["paths"] as? [String] ?? []
+            let userApproved = argBool(arguments, "user_approved", default: false)
             guard !paths.isEmpty else {
                 return (ToolOut(text: "plan_cleanup requires a non-empty 'paths' array",
                                 structured: ["error": "invalid_params"]), true)
             }
             do {
-                let plan = try await agentPlan(paths: paths)
-                var text = "Plan \(plan.planId) created — valid ~10 min.\n"
-                text += "\(plan.items.count) item(s), \(human(plan.totalBytes)) to free"
+                let plan = try await agentPlan(paths: paths, humanOverride: userApproved)
+                var text = "Plan \(plan.planId) created — valid ~10 min"
+                    + (userApproved ? " (user_approved=true)" : "") + ".\n"
+                text += "\(plan.items.count) item(s), \(human(plan.totalBytes)) to move to the Trash"
+                    + " — NOTE: space is NOT reclaimed by moving to Trash; it is only freed after the Trash is emptied."
                 if !plan.refused.isEmpty {
-                    text += "; \(plan.refused.count) refused:\n"
-                    text += plan.refused.map { "  \($0.path) — \($0.refusal?.rawValue ?? "?")" }
-                        .joined(separator: "\n")
+                    text += "\n\(plan.refused.count) refused:\n"
+                    text += plan.refused.map { item -> String in
+                        var s = "  \(item.path) — \(item.refusal?.rawValue ?? "?")"
+                        if !userApproved, item.humanMayTrash,
+                           item.refusal == .unknownToKnowledgeBase || item.refusal == .notAKnownLocation {
+                            s += " (if the user explicitly approves, re-run plan_cleanup with user_approved=true)"
+                        }
+                        return s
+                    }.joined(separator: "\n")
                 }
                 text += "\nShow this summary to the user and get consent, then execute_cleanup "
-                    + "with plan_id \(plan.planId)."
-                return (ToolOut(text: text, structured: structify(plan)), plan.refused.isEmpty ? false : true)
+                    + "with plan_id \(plan.planId). After it succeeds, remind the user to empty the Trash to reclaim space."
+                // 部分被拒不等于整次计划失败：调用方看 text 与 structured 自己判断
+                return (ToolOut(text: text, structured: structify(plan)), false)
             } catch let e as AgentAPIError {
+                if case .invalidPath = e {
+                    // 全部被拒时 agentPlan 会抛 invalidPath，不能只剩一句「没有可删的」：
+                    // 逐项解释拒绝原因，并告诉 agent 哪些能靠 user_approved=true 放行。
+                    var refused: [AgentItem] = []
+                    for raw in paths {
+                        let item = await agentExplain(path: raw)
+                        if !item.agentMayTrash { refused.append(item) }
+                    }
+                    var text = "Plan NOT created: none of the \(paths.count) path(s) are eligible to move to the Trash.\n"
+                    for item in refused {
+                        var s = "  \(item.path) — \(item.refusal?.rawValue ?? "?")"
+                        if !userApproved, item.humanMayTrash,
+                           item.refusal == .unknownToKnowledgeBase || item.refusal == .notAKnownLocation {
+                            s += " (if the user explicitly approves, re-run plan_cleanup with user_approved=true)"
+                        }
+                        text += "\n" + s
+                    }
+                    let itemsDict: [[String: Any]] = refused.map { r in
+                        ["path": r.path, "bytes": r.bytes, "tier": r.tier,
+                         "refusal": r.refusal?.rawValue ?? "",
+                         "human_may_trash": r.humanMayTrash] as [String: Any]
+                    }
+                    return (ToolOut(text: text,
+                                    structured: ["error": e.description, "refused": itemsDict]), true)
+                }
                 return (agentErrorOut(e), true)
             } catch {
                 return (ToolOut(text: "plan failed: \(error.localizedDescription)",
@@ -765,14 +1065,35 @@ enum MCPServer {
             }
             do {
                 let result = try agentExecute(planId: planId, client: clientName)
-                var text = "Moved \(result.trashed.count) item(s), \(human(result.totalBytes)) to the Trash."
-                if !result.failed.isEmpty {
-                    text += "\nRefused/failed items:"
-                    text += result.failed.map { "  \($0.path) — \($0.reason)" }.joined(separator: "\n")
+                var text: String
+                if result.trashed.isEmpty {
+                    text = "Moved 0 items to the Trash — NOTHING was moved and NO space was freed."
+                } else {
+                    text = "Moved \(result.trashed.count) item(s), \(human(result.totalBytes)) to the Trash. "
+                        + "SPACE NOT FREED YET: the items still occupy disk in the Trash. Space is only reclaimed "
+                        + "after the user empties the Trash (via Finder › Empty Trash). Tell the user this clearly."
                 }
-                text += "\nUndo anytime with undo_cleanup"
+                if !result.failed.isEmpty {
+                    text += "\nRefused/failed items (\(result.failed.count)):"
+                    for f in result.failed {
+                        text += "\n  \(f.path) — \(f.reason)"
+                        if let d = f.detail, !d.isEmpty { text += "\n      detail: \(d)" }
+                        if let ns = f.nextStep, !ns.isEmpty { text += "\n      next_step: \(ns)" }
+                        if let subs = f.suggestedSubpaths, !subs.isEmpty {
+                            text += "\n      suggested_subpaths (can be planned separately to skip unreadable items): "
+                            text += subs.prefix(8).joined(separator: ", ")
+                            if subs.count > 8 { text += " ... (\(subs.count) total, see structured failed[].suggested_subpaths)" }
+                        }
+                    }
+                }
+                text += "\nUndo anytime before emptying Trash with undo_cleanup"
                     + (result.operationId.isEmpty ? "" : " (operation_id \(result.operationId))") + "."
-                return (ToolOut(text: text, structured: structify(result)), result.failed.isEmpty ? false : true)
+                var structured = structify(result)
+                structured["space_reclaimed_now"] = false
+                structured["reclaim_note"] = "Items are in the Trash, not yet deleted. Empty the Trash via Finder to free space."
+                // 有搬走一部分属于「部分成功」，不再用 isError 把它打成整体失败
+                let hardFailure = result.trashed.isEmpty && !result.failed.isEmpty
+                return (ToolOut(text: text, structured: structured), hardFailure)
             } catch let e as AgentAPIError {
                 return (agentErrorOut(e), true)
             } catch {
@@ -915,13 +1236,20 @@ enum MCPServer {
 
     // MARK: - 结构化输出
 
-    /// Encodable -> JSONSerialization 可写回的任意 JSON（structuredContent 用）
+    /// Encodable -> JSONSerialization 可写回的任意 JSON（structuredContent 用）。
+    /// 编码/转换失败绝不静默返回空字典（那会让 agent 以为「没有数据」）：返回显式 error 字段并写 stderr。
     static func structify<T: Encodable>(_ value: T) -> [String: Any] {
-        guard let data = try? JSONEncoder.agentAPI.encode(value),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [:]
+        do {
+            let data = try JSONEncoder.agentAPI.encode(value)
+            if let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return obj
+            }
+            logStructifyError("encoded JSON is not a dictionary for \(T.self)")
+            return ["error": "structured_encoding_failed", "detail": "encoded JSON is not a dictionary"]
+        } catch {
+            logStructifyError("\(error)")
+            return ["error": "structured_encoding_failed", "detail": "\(error)"]
         }
-        return obj
     }
 
     static func structify<T: Encodable>(_ value: [T]) -> [String: Any] {
@@ -929,11 +1257,23 @@ enum MCPServer {
     }
 
     static func structifyArray<T: Encodable>(_ value: [T]) -> [[String: Any]] {
-        guard let data = try? JSONEncoder.agentAPI.encode(value),
-              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return []
+        do {
+            let data = try JSONEncoder.agentAPI.encode(value)
+            return (try JSONSerialization.jsonObject(with: data) as? [[String: Any]]) ?? []
+        } catch {
+            logStructifyError("\(error)")
+            return [["error": "structured_encoding_failed", "detail": "\(error)"]]
         }
-        return arr
+    }
+
+    private static func logStructifyError(_ msg: String) {
+        if let data = "DiskWise MCP structured encoding failed: \(msg)\n".data(using: .utf8) {
+            FileHandle.standardError.write(data)
+        }
+    }
+
+    static func argBool(_ args: [String: Any], _ key: String, default def: Bool) -> Bool {
+        (args[key] as? NSNumber)?.boolValue ?? def
     }
 }
 

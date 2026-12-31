@@ -440,7 +440,26 @@ public func isDeletable(_ url: URL) -> Bool {
     let apps = applicationsDir()
     if p == home || p.hasPrefix(home + "/") { return true }
     if p == apps || p.hasPrefix(apps + "/") { return true }
-    return sharedTempRoots.contains { p.hasPrefix($0 + "/") }
+    if sharedTempRoots.contains(where: { p.hasPrefix($0 + "/") }) { return true }
+    return isInsideSystemCacheTemp(p)
+}
+
+/// `/var/folders/<h>/<h>/C`（按用户缓存）与 `X`（构建/签名临时区，如 Chrome 的
+/// code_sign_clone）底下的**子项**：这两类是系统划给用户态程序攒缓存和编译残留的地方，
+/// 实测常堆出几十 GB 的临时副本。只放行它们下面的项，C/X 目录本体、`T`（进程临时目录，
+/// 常有程序正在写的数据与权限敏感文件）一律仍不可删；agent 自动删仍受知识库 tier 约束，
+/// 非知识库条目须用户明确同意（humanOverride）才进计划。
+private func isInsideSystemCacheTemp(_ p: String) -> Bool {
+    for prefix in ["/private/var/folders/", "/var/folders/"] where p.hasPrefix(prefix) {
+        let rest = String(p.dropFirst(prefix.count))
+        let segs = rest.split(separator: "/").map(String.init)
+        // 结构：<一级>/<二级>/C|X/<至少一个子项...>，C/X 本体或目录上一级不算
+        if segs.count >= 4, segs[2] == "C" || segs[2] == "X",
+           !segs[0].isEmpty, !segs[1].isEmpty, !segs[3].isEmpty {
+            return true
+        }
+    }
+    return false
 }
 
 /// 这一处**整块**能不能搬进废纸篓：`isDeletable` 说「这个位置归本工具管」，

@@ -2464,5 +2464,175 @@ check(AdviceScanner.isSIPProtected("/System/Library/CoreServices"),
 check(AdviceScanner.isSIPProtected("/usr/bin/swift"),
       "系统缓存：/usr 仍然算 SIP 保护")
 
+// MARK: - 本轮 MCP 修复回归自检
+
+// A. 系统缓存/临时区放行边界：C、X 的子项可删，本体与 T 目录仍不可删
+check(isDeletable(URL(fileURLWithPath: "/private/var/folders/yw/abc123/C/com.google.Chrome.code_sign_clone")) &&
+      isDeletable(URL(fileURLWithPath: "/var/folders/yw/abc123/X/some.build/item")),
+      "范围：/var/folders 下 C、X 的子项放行")
+check(!isDeletable(URL(fileURLWithPath: "/private/var/folders/yw/abc123/C")) &&
+      !isDeletable(URL(fileURLWithPath: "/private/var/folders/yw/abc123/X")) &&
+      !isDeletable(URL(fileURLWithPath: "/private/var/folders/yw/abc123/T/x.bin")) &&
+      !isDeletable(URL(fileURLWithPath: "/opt/homebrew/lib/libfoo.dylib")),
+      "范围：C/X/T 目录本体与 /opt 库仍禁删")
+
+// B. unused_app 口径：拿不到可靠 last_used_date 时只报 file_mtime，绝不推 review
+do {
+    let now = Date()
+    let oldMtime = now.addingTimeInterval(-120 * 86400)
+    let fallback = AdviceScanner.evaluateAppCandidate(
+        path: "/tmp/dw-selftest-fake-\(UUID().uuidString).app", name: "WeChat",
+        newestFileDate: oldMtime, lastUsedDate: nil, staleDays: 90, now: now)
+    check(fallback.recommend == "keep" && fallback.staleBasis == "file_mtime" &&
+          fallback.why.contains("NOT days since"),
+          "闲置 App：无 last_used_date 时判 keep 且标明 mtime 口径（\(fallback.recommend) / \(fallback.staleBasis)）")
+    let reliable = AdviceScanner.evaluateAppCandidate(
+        path: "/tmp/dw-selftest-fake2-\(UUID().uuidString).app", name: "OldApp",
+        newestFileDate: now.addingTimeInterval(-30 * 86400),
+        lastUsedDate: now.addingTimeInterval(-100 * 86400),
+        staleDays: 90, now: now)
+    check(reliable.recommend == "review" && reliable.staleBasis == "last_used_date",
+          "闲置 App：可靠 last_used_date 超 90 天才判 review")
+}
+
+// C. Agent humanOverride、permission_denied 错误码与子项拆分建议、资产去重、PathExplorer
+let extraFixtures = "/tmp/dw-selftest-extra-\(UUID().uuidString)"
+let fx = URL(fileURLWithPath: extraFixtures)
+do {
+    let fm = FileManager.default
+    let ahome = fx.appendingPathComponent("home")
+    let unkDir = ahome.appendingPathComponent("my-unknown-cache")
+    try fm.createDirectory(at: unkDir.appendingPathComponent("sub"), withIntermediateDirectories: true)
+    try Data(repeating: 0x41, count: 65536).write(to: unkDir.appendingPathComponent("a.bin"))
+    try Data(repeating: 0x42, count: 65536).write(to: unkDir.appendingPathComponent("sub/b.bin"))
+    setenv("DISKWISE_HOME_SHIM", ahome.path, 1)
+    let aidx = VerdictIndex(entries: loadSafetyEntries(from: _dbURL))
+
+    do {
+        _ = try await agentPlan(paths: [unkDir.path], humanOverride: false, index: aidx)
+        check(false, "user_approved 缺省（严格模式）：知识库外路径单独成计划应抛 invalid_path")
+    } catch AgentAPIError.invalidPath {
+        check(true, "user_approved 缺省（严格模式）：知识库外路径单独成计划被拒（invalid_path，MCP 层展开逐项原因）")
+    }
+    // 混入假家目录下已知 safe 的 ~/.cache/whisper 验证部分被拒时 refused 明细保留
+    let safeDir = ahome.appendingPathComponent(".cache/whisper")
+    try fm.createDirectory(at: safeDir, withIntermediateDirectories: true)
+    try Data(repeating: 0x11, count: 8192).write(to: safeDir.appendingPathComponent("c.bin"))
+    let mixedPlan = try await agentPlan(paths: [safeDir.path, unkDir.path], humanOverride: false, index: aidx)
+    check(mixedPlan.items.count == 1 && mixedPlan.refused.count == 1 &&
+          mixedPlan.refused.first?.refusal?.rawValue == "unknown_to_knowledge_base",
+          "部分被拒时计划保留 refused 明细与 unknown_to_knowledge_base 原因")
+
+    let humanPlan = try await agentPlan(paths: [unkDir.path], humanOverride: true, index: aidx)
+    check(humanPlan.items.count == 1, "user_approved=true（humanOverride）：知识库外非保护路径进计划")
+    if humanPlan.items.count == 1 {
+        let res = try agentExecute(planId: humanPlan.planId, index: aidx, trash: { _ in
+            throw TrashError.permissionDenied("Operation not permitted (EPERM)")
+        })
+        let f = res.failed.first
+        check(res.trashed.isEmpty && f?.reason == "permission_denied" &&
+              f?.nextStep != nil && f?.detail != nil,
+              "权限失败错误码为 permission_denied，并带 detail 与 next_step（实得 \(f?.reason ?? "nil")）")
+        check(f?.suggestedSubpaths?.contains(unkDir.appendingPathComponent("sub").path) == true,
+              "整包权限失败时给出可直接拆分子项建议（\(f?.suggestedSubpaths ?? [])）")
+        check(fm.fileExists(atPath: unkDir.appendingPathComponent("a.bin").path),
+              "权限失败时原文件仍在原处，未丢数据")
+    }
+    unsetenv("DISKWISE_HOME_SHIM")
+
+    // 资产扫描：嵌套 roots 输入也不重复计数，total 等于各资产之和且物理字节口径成立
+    let proj = fx.appendingPathComponent("proj")
+    let outDir = proj.appendingPathComponent("build/out")
+    try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+    try Data(repeating: 0x7F, count: 2 * 1024 * 1024).write(to: outDir.appendingPathComponent("app.bin"))
+    let regen = RegenAssetScanner.scan(roots: [fx.appendingPathComponent("proj").path,
+                                               proj.appendingPathComponent("build").path,
+                                               outDir.path], minBytes: 1)
+    let noOverlap = regen.assets.allSatisfy { a in
+        regen.assets.allSatisfy { b in a.path == b.path || !b.path.hasPrefix(a.path + "/") }
+    }
+    check(noOverlap && regen.totalBytes == regen.assets.reduce(Int64(0), { $0 + $1.bytes }) && regen.totalBytes > 0,
+          "scan_project_assets：资产两两不嵌套、total_bytes 等于各项之和（count=\(regen.assets.count), total=\(regen.totalBytes)）")
+
+    // PathExplorer：子项归属、最大文件、创建 vs 修改口径分离
+    try fm.createDirectory(at: fx.appendingPathComponent("scan/sub"), withIntermediateDirectories: true)
+    let bigURL = fx.appendingPathComponent("scan/big.bin")
+    let oldURL = fx.appendingPathComponent("scan/old.bin")
+    try Data(repeating: 0x33, count: 4 * 1024 * 1024).write(to: bigURL)
+    try Data(repeating: 0x44, count: 4096).write(to: fx.appendingPathComponent("scan/sub/small.bin"))
+    try Data(repeating: 0x55, count: 3 * 1024 * 1024).write(to: oldURL)
+    try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-45 * 86400)], ofItemAtPath: oldURL.path)
+    // APFS 改 mtime 到过去会把 birthtime 一并往回拉；用 setattrlist 把创建时间单独设回此刻，
+    // 造出「今天新建但内容写于 45 天前」的夹具，才能分开验 birthtime 与 mtime 两个口径。
+    do {
+        var al = attrlist()
+        al.bitmapcount = 5
+        al.commonattr = attrgroup_t(0x00000200) // ATTR_CMN_CRTIME
+        let sz = MemoryLayout<attrlist>.size
+        let buf = UnsafeMutableRawPointer.allocate(byteCount: sz + 16, alignment: 8)
+        defer { buf.deallocate() }
+        buf.initializeMemory(as: UInt8.self, repeating: 0, count: sz + 16)
+        memcpy(buf, &al, sz)
+        var ts = timespec(tv_sec: time(nil), tv_nsec: 0)
+        withUnsafeBytes(of: &ts) { raw in buf.advanced(by: sz).copyMemory(from: raw.baseAddress!, byteCount: 16) }
+        let rc = setattrlist(oldURL.path, &al, buf.advanced(by: sz), 16, 0)
+        check(rc == 0, "夹具：setattrlist 成功把 old.bin 的 birthtime 设回当前时间（rc=\(rc) errno=\(errno)）")
+    }
+    let ps = PathExplorer.scan(path: fx.appendingPathComponent("scan").path)
+    check(ps.exists && ps.files == 3 && !ps.partial, "scan_path：3 个文件全量读到且非 partial（files=\(ps.files)）")
+    check(ps.largestFiles.first?.path == bigURL.path, "scan_path：largest_files 第一名是 4MB 文件")
+    check(ps.children.contains { $0.name == "sub" && $0.bytes >= 4096 } &&
+          ps.children.contains { $0.name == "big.bin" },
+          "scan_path：children 直接子项排行含子目录大小与文件")
+    check(ps.created30dBytes == ps.bytes && ps.modified30dBytes < ps.bytes,
+          "scan_path：birthtime 口径含全部新建文件，mtime 口径排除 45 天前修改项（created=\(ps.created30dBytes), modified=\(ps.modified30dBytes), total=\(ps.bytes)）")
+} catch {
+    check(false, "新增回归测试抛错：\(error)")
+    unsetenv("DISKWISE_HOME_SHIM")
+}
+try? FileManager.default.removeItem(at: fx)
+
+// 软链启动（如 Homebrew /opt/homebrew/bin/diskwise）也能定位到 .app/Contents/Resources
+do {
+    let root = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("dw-reslink-\(UUID().uuidString)", isDirectory: true)
+    let macOS = root.appendingPathComponent("DiskWise.app/Contents/MacOS", isDirectory: true)
+    let resDir = root.appendingPathComponent("DiskWise.app/Contents/Resources/en.lproj", isDirectory: true)
+    try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
+    try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
+    let realBin = macOS.appendingPathComponent("diskwise")
+    fm.createFile(atPath: realBin.path, contents: Data([0x7f]))
+    try Data("k".utf8).write(to: root.appendingPathComponent("DiskWise.app/Contents/Resources/safety_db.json"))
+    try Data("en".utf8).write(to: resDir.appendingPathComponent("Localizable.strings"))
+    let link = root.appendingPathComponent("bin-diskwise")
+    try fm.createSymbolicLink(at: link, withDestinationURL: realBin)
+    let foundDB = resourceUpwards(fromExecutable: link, name: "safety_db", ext: "json")
+    check(foundDB?.path == root.appendingPathComponent("DiskWise.app/Contents/Resources/safety_db.json").path,
+          "软链启动资源定位：沿真实可执行路径上溯命中 Contents/Resources/safety_db.json")
+    let foundEn = resourceUpwards(fromExecutable: link, name: "Localizable", ext: "strings",
+                                  subdirectory: "en.lproj")
+    check(foundEn?.path == resDir.appendingPathComponent("Localizable.strings").path,
+          "软链启动资源定位：en.lproj/Localizable.strings 同样命中")
+    try? fm.removeItem(at: root)
+}
+
+// 新增 7 条知识库规则在真实 VerdictIndex 中命中预期 tier（纯字符串匹配，不依赖本机目录存在）
+do {
+    let realIdx = VerdictIndex(entries: loadSafetyEntries(from: _dbURL))
+    let cases: [(String, VerdictTier)] = [
+        ("~/.pub-cache", .safe),
+        ("~/.qoder/plugins/cache", .redo),
+        ("~/.zcode/cli/image-cache", .safe),
+        ("~/Library/Application Support/Google/GoogleUpdater/crx_cache", .safe),
+        ("~/Library/Caches/GoogleUpdater", .safe),
+        ("~/Library/Caches/com.apple.SwiftUI.DragABCDEF", .safe),
+        ("~/Library/Caches/qoder-updater", .safe),
+    ]
+    for (pat, expected) in cases {
+        let got = realIdx.verdict(for: expandHome(pat)).tier
+        check(got == expected, "知识库新规则命中：\(pat) -> \(expected.rawValue)（实测 \(got.rawValue)）")
+    }
+}
+
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

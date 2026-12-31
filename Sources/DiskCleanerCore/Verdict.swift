@@ -145,7 +145,48 @@ public struct VerdictIndex {
 /// 刻意不用 `Bundle.module`——它的生成代码找不到 `.bundle` 就 `fatalError`，
 /// 且回退路径是构建机的绝对路径，等于只有开发者自己的机器能打开这一页。
 public func safetyDBFileURL() -> URL? {
-    if let u = Bundle.main.url(forResource: "safety_db", withExtension: "json") { return u }
+    if let u = appResourceURL(forResource: "safety_db", withExtension: "json") { return u }
     let dev = "Sources/DiskCleaner/Resources/safety_db.json"
     return FileManager.default.fileExists(atPath: dev) ? URL(fileURLWithPath: dev) : nil
+}
+
+/// 从可执行文件（可为软链）解析真实路径，向上最多 6 级找 `<dir>/Resources/<subdirectory>/<name>.<ext>`。
+/// 覆盖 `Foo.app/Contents/MacOS/diskwise`（在 `Contents` 级命中 `Contents/Resources`）。
+public func resourceUpwards(fromExecutable execURL: URL, name: String, ext: String,
+                            subdirectory: String? = nil) -> URL? {
+    let fm = FileManager.default
+    var dir = execURL.resolvingSymlinksInPath().standardizedFileURL.deletingLastPathComponent()
+    for _ in 0..<6 {
+        var res = dir.appendingPathComponent("Resources", isDirectory: true)
+        if let sub = subdirectory { res.appendPathComponent(sub, isDirectory: true) }
+        let file = res.appendingPathComponent("\(name).\(ext)")
+        if fm.fileExists(atPath: file.path) { return file }
+        let next = dir.deletingLastPathComponent()
+        if next.path == dir.path { break }
+        dir = next
+    }
+    return nil
+}
+
+/// 打包资源查找：先试 Bundle.main；进程经软链（如 Homebrew `/opt/homebrew/bin/diskwise`）
+/// 启动时 Bundle.main 落在软链目录拿不到 .app 资源，再按真实可执行文件位置向上找 Resources。
+public func appResourceURL(forResource name: String, withExtension ext: String,
+                           subdirectory: String? = nil) -> URL? {
+    if let u = Bundle.main.url(forResource: name, withExtension: ext, subdirectory: subdirectory) {
+        return u
+    }
+    var execs: [URL] = []
+    if let u = Bundle.main.executableURL { execs.append(u) }
+    if let arg0 = CommandLine.arguments.first, !arg0.isEmpty {
+        let base = arg0.hasPrefix("/")
+            ? URL(fileURLWithPath: arg0)
+            : URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(arg0)
+        execs.append(base)
+    }
+    for e in execs {
+        if let u = resourceUpwards(fromExecutable: e, name: name, ext: ext, subdirectory: subdirectory) {
+            return u
+        }
+    }
+    return nil
 }

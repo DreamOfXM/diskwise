@@ -107,11 +107,23 @@ The GIF at the top of this page plays this exact order:
 
 ## For AI agents
 
-The direct-download build ships a `diskwise` CLI (the App Store build doesn't), and it doubles as a
+The Homebrew and direct-download builds ship a `diskwise` CLI, and it doubles as a
 [Model Context Protocol](https://modelcontextprotocol.io) server — Claude Code, Cursor, Codex, Qoder,
 OpenCode, Zed, ZCode and Claude Desktop can all reclaim disk space for you. It can't `rm -rf`: the only
-removal path moves known-safe items to the Trash, every operation is undoable, and risky locations are
-never touchable.
+removal path moves items to the Trash, every operation is undoable, and risky locations are
+never touchable. **MCP is only available in the Homebrew / direct-download build** — the Mac App Store
+build ships no CLI and its sandbox prevents whole-disk scanning.
+
+The 14 tools cover whole-disk accounting (`disk_overview`), cleanup candidates (`scan_disk`), project
+regenerable assets (`scan_project_assets`), unused apps and leftovers (`scan_unused`), and arbitrary-path
+drill-down (`scan_path` — any folder's top subfolders, largest files, and new-vs-modified growth by birth
+date vs mtime). When macOS blocks directories (e.g. without Full Disk Access), scans say so up front and
+list the exact unreadable paths instead of silently under-reporting; by default they also open the Full
+Disk Access settings pane (`request_access: false` to opt out). Nothing moves without a plan, and items
+outside the built-in safety knowledge base additionally require your explicit `user_approved: true`.
+
+With Homebrew installed, `/opt/homebrew/bin/diskwise` (Apple Silicon) or `/usr/local/bin/diskwise` (Intel)
+is already on your PATH and can be used in place of the bundle path below.
 
 **Put DiskWise in `/Applications` before copying this.** The path below points at that copy; a build
 left on the Desktop or run straight off the mounted DMG stops working the moment it moves or gets deleted.

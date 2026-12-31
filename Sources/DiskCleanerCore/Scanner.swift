@@ -62,7 +62,7 @@ public struct DirScan {
 }
 
 /// 目录能打开却读不出条目时返回 0；打不开时返回 errno。
-private func probeErrno(_ path: String) -> Int32 {
+public func probeErrno(_ path: String) -> Int32 {
     guard let d = opendir(path) else { return errno }
     closedir(d)
     return 0
@@ -649,6 +649,9 @@ public struct TrashRecord: Equatable {
 public enum TrashError: Error {
     case protected(String)
     case outsideAllowed(String)
+    /// 权限不足（EPERM/EACCES 或 Cocoa 无权限错误码）：跟普通「移入失败」分开，
+    /// 调用方据此给出「开完全磁盘访问 / 管理员授权」的下一步，而不是当成未知故障。
+    case permissionDenied(String)
     case failed(String)
     case noTrashLocation
     case noFinderScript
@@ -666,6 +669,7 @@ public enum TrashError: Error {
         switch self {
         case .protected: return "系统保护路径，不能整体删除"
         case .outsideAllowed: return "超出允许范围（仅限家目录、/Applications 与 /tmp、/var/tmp）"
+        case .permissionDenied: return "权限不足，无法移入废纸篓"
         case .failed: return "移入废纸篓失败"
         case .noTrashLocation: return "系统未返回废纸篓位置"
         case .noFinderScript: return "无法创建访达指令"
@@ -679,12 +683,34 @@ public enum TrashError: Error {
     /// 路径或系统原话，不翻译
     public var detail: String {
         switch self {
-        case .protected(let s), .outsideAllowed(let s), .failed(let s),
+        case .protected(let s), .outsideAllowed(let s), .failed(let s), .permissionDenied(let s),
              .finderRefused(let s), .automationDenied(let s), .finderUnreachable(let s),
              .finderCanceled(let s): return s
         case .noTrashLocation, .noFinderScript: return ""
         }
     }
+}
+
+/// 判断一个 Cocoa/POSIX 错误是不是「权限不够」：NSFileReadNoPermissionError(256)、
+/// NSFileWriteNoPermissionError(513)，或底层 errno 为 EACCES/EPERM（含子错误 NSUnderlyingErrorKey）。
+public func isPermissionError(_ error: Error) -> Bool {
+    let ns = error as NSError
+    let permCodes = [Int(NSFileReadNoPermissionError), Int(NSFileWriteNoPermissionError)]
+    if ns.domain == NSCocoaErrorDomain && permCodes.contains(ns.code) { return true }
+    if ns.domain == NSPOSIXErrorDomain && (ns.code == Int(EACCES) || ns.code == Int(EPERM)) { return true }
+    if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+        if underlying.domain == NSPOSIXErrorDomain
+            && (underlying.code == Int(EACCES) || underlying.code == Int(EPERM)) { return true }
+    }
+    return false
+}
+
+/// 权限失败的详情：保留系统原话，同时把底层 errno 摆出来，方便分清 EPERM（TCC）还是 EACCES（root 属主）。
+public func trashPermissionDetail(_ error: Error) -> String {
+    let ns = error as NSError
+    var codes = ["code=\(ns.code)"]
+    if let u = ns.userInfo[NSUnderlyingErrorKey] as? NSError { codes.append("posix=\(u.code)") }
+    return "\(error.localizedDescription) (\(ns.domain) \(codes.joined(separator: ", ")))"
 }
 
 public func trashItem(_ url: URL) throws -> URL {
@@ -694,7 +720,7 @@ public func trashItem(_ url: URL) throws -> URL {
     do {
         try FileManager.default.trashItem(at: url, resultingItemURL: &out)
     } catch {
-        throw TrashError.failed(error.localizedDescription)
+        throw isPermissionError(error) ? TrashError.permissionDenied(trashPermissionDetail(error)) : TrashError.failed(error.localizedDescription)
     }
     guard let t = out as URL? else { throw TrashError.noTrashLocation }
     return t

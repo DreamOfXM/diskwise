@@ -17,6 +17,17 @@ Since Homebrew 6, non-official taps are untrusted by default. Installing by the 
 qualified name trusts just this cask; if Homebrew asks for more, `brew trust --cask
 dreamofxm/diskwise/diskwise` covers it and nothing else.
 
+The cask also links `diskwise` into Homebrew's `bin` (`/opt/homebrew/bin/diskwise` on Apple Silicon,
+`/usr/local/bin/diskwise` on Intel), so the MCP server can be registered with that path instead of the
+bundle path:
+
+```sh
+claude mcp add diskwise -- /opt/homebrew/bin/diskwise mcp
+```
+
+MCP (and the `diskwise` CLI in general) ships only in the Homebrew / GitHub release builds — the Mac
+App Store build has no CLI and its sandbox cannot scan or clean outside its container.
+
 Once the tap exists, the usual commands work on the short name:
 
 ```sh

@@ -227,21 +227,23 @@ qoder mcp add diskwise -- "/Applications/DiskWise.app/Contents/MacOS/diskwise" m
 
 改完要**完全退出**再打开（不是关窗口）。新版官方更推 `.mcpb` 扩展包那条路，手写配置仍然支持。
 
-Homebrew 用户：cask 提供 `diskwise` 命令（发新版起加入 `binary` 一行后），
-上述所有配置里的路径都可以换成 `/opt/homebrew/bin/diskwise`。
+Homebrew 用户：自 v2.4.4 起 cask 提供 `diskwise` 命令（软链到 `.app` 内的 CLI，知识库与英文词表均可正常加载），
+上述所有配置里的路径都可以换成 `/opt/homebrew/bin/diskwise`（Intel Mac 为 `/usr/local/bin/diskwise`）。
+MCP 仅在 Homebrew / GitHub 直链版可用；Mac App Store 版不带 CLI 且受沙盒限制，无法做全盘扫描。
 
 ## MCP 工具
 
 | 工具 | 说明 |
 |---|---|
-| `disk_overview()` | 只读：整盘账——每块空间都有归属（闭合账，没有「没量到」的黑洞）、按体积排序的位置清单、以及一个 `access` 字段：哪些目录因权限读不到、当前有没有完全磁盘访问、下一步怎么授权。回答「磁盘空间都去哪了」用它 |
-| `open_access_settings()` | 打开系统设置「隐私与安全性 → 完全磁盘访问权限」。当 `disk_overview` 报读不到的目录时调它——macOS 不允许程序自己授权，必须由人勾；勾完要**重启 MCP server** 新权限才生效，然后重扫 |
-| `scan_disk(category?, min_bytes?)` | 只读：**只能删的清单**——知识库认识的位置，不是整盘用量。它的合计远小于盘的已用空间，这是设计如此；要查空间去向用 `disk_overview` |
-| `scan_project_assets(roots?, min_bytes?, stale_days?)` | 只读：**白名单看不到的那部分**——项目内部的可再生资产（模型权重、node_modules、.venv、构建产物、历史跑分）。按 inode 去重硬链接（HuggingFace 的 snapshots/blobs 只算一次），每个资产带大小、多久没动（stale_days）、类型和恢复方式。回答「过期的、不是缓存的垃圾在哪」用它，通常比 `scan_disk` 挖出的多。把报出的路径交给 `plan_cleanup` 才真正腾空间 |
-| `scan_unused(roots?, min_bytes?, stale_days?)` | 只读：**建议层**——很久没打开的应用、旧会话历史、备份/快照、同一工具的多个版本、装完没删的安装包、没人管的旧项目、应用卸载后留下的数据、废纸篓。每条带 `recommend`：`safe`（删了不丢东西）/ `review`（大概率没用但存着数据）/ `keep`（在用或太新）/ `blocked`（真的动不了，附 `blocked_reason` 与 `user_action`）。体积是物理占盘，稀疏项另有标注。**只给建议，不删任何东西** |
+| `disk_overview(request_access?, force_request_access?)` | 只读：整盘账——每块空间都有归属（闭合账，没有「没量到」的黑洞）、按体积排序的位置清单、以及一个 `access` 字段：哪些目录因权限读不到、当前有没有完全磁盘访问、下一步怎么授权。回答「磁盘空间都去哪了」用它 |
+| `open_access_settings()` | 打开系统设置「隐私与安全性 → 完全磁盘访问权限」。当扫描报读不到的目录时调它——macOS 不允许程序自己授权，必须由人勾；新拉起的扫描子进程通常立即继承权限，若仍报未授权则重启客户端的 MCP 连接后重扫 |
+| `scan_disk(category?, min_bytes?, request_access?, force_request_access?)` | 只读：**只能删的清单**——知识库认识的位置，不是整盘用量。它的合计远小于盘的已用空间，这是设计如此；要查空间去向用 `disk_overview` |
+| `scan_path(path, limit?, top_files?, request_access?, force_request_access?)` | 只读：**任意路径下钻**（不限知识库白名单）——直接子项大小排行、最大文件 Top N、按创建时间（birthtime）的近 7/14/30 天新增字节与按修改时间（mtime）的改动字节，以及一级子项增长排行。返回物理/逻辑字节、`partial` 与受阻路径列表。查「某个目录最近为什么暴涨」用它 |
+| `scan_project_assets(roots?, min_bytes?, stale_days?, request_access?, force_request_access?)` | 只读：**白名单看不到的那部分**——项目内部的可再生资产（模型权重、node_modules、.venv、构建产物、历史跑分）。按 inode 去重硬链接（HuggingFace 的 snapshots/blobs 只算一次），资产根互不嵌套、按物理字节 `st_blocks×512` 计量并另给 `logical_bytes`，每个资产带恢复方式。把报出的路径交给 `plan_cleanup` 才真正进清理流程 |
+| `scan_unused(roots?, min_bytes?, stale_days?, request_access?, force_request_access?)` | 只读：**建议层**——很久没打开的应用、旧会话历史、备份/快照、同一工具的多个版本、装完没删的安装包、没人管的旧项目、应用卸载后留下的数据、废纸篓。每条带 `recommend`：`safe` / `review` / `keep` / `blocked`（附 `blocked_reason` 与 `user_action`）。体积是物理占盘。**只给建议，不删任何东西** |
 | `explain_path(path)` | 只读：一个路径的完整画像与拒绝原因 |
-| `plan_cleanup(paths[])` | 只读：生成计划。**description 要求模型把摘要给用户看、取得同意后再执行** |
-| `execute_cleanup(plan_id)` | 按计划移入废纸篓（可撤销，`destructiveHint: false`） |
+| `plan_cleanup(paths[], user_approved?)` | 只读：生成计划。**description 要求模型把摘要给用户看、取得同意后再执行**。知识库外的 `unknown_to_knowledge_base` / `not_a_known_location` 项，在用户明确同意后传 `user_approved: true` 才放行；`may_lose_data` / `protected` / `symlink` 即使传了也拒。若部分或全部被拒，返回文本与 `structured.refused` 逐项列出拒绝原因（不会只报一句 `invalid_path`） |
+| `execute_cleanup(plan_id)` | 按计划移入废纸篓（可撤销，`destructiveHint: false`）。**移入废纸篓不等于立即释放磁盘空间**：返回 `space_reclaimed_now: false` 并提示需清空废纸篓后才真正回收，附带 `undo` 撤销编号。单条失败返回 `reason`（权限问题为 `permission_denied`）、`detail`、`next_step`，整包失败时尽量给出可拆分重试的子路径 `suggested_subpaths` |
 | `undo_cleanup(operation_id?)` | 整单恢复 |
 | `cleanup_history(limit?)` | 只读：最近操作 |
 | `diag_coverage()` | 只读：诊断转储的定向发现——命中清单 + 动不了的观察位置（原因码与拒绝词同源） |
@@ -265,8 +267,9 @@ Homebrew 用户：cask 提供 `diskwise` 命令（发新版起加入 `binary` �
 - `stale_days` 一定配 `stale_basis`：`file_mtime`（按内部最新文件）/ `container_date`（按备份/快照
   容器自身的日期）/ `last_used_date`（按系统记的上次打开）。**备份目录必须看 container_date**——
   快照里的文件保留着原始旧时间，按文件时间判会把昨天刚备份的记忆说成两年前的老东西。
-- 应用的上次打开时间在 macOS 上经常是 `(null)`，而且偶尔是假的（索引活动会刷新它）。拿不到就退回
-  文件时间并在 `why` 里说明，不编一个日期。
+- 应用的上次打开时间在 macOS 上经常是 `(null)`，而且偶尔是假的（索引活动会刷新它）。拿不到可靠的
+  `last_used_date` 时退回 `file_mtime`（bundle 内最新文件时间，代表安装/更新时间），在 `why` 与文本里
+  明确标出 `NOT last-open`，且 `unused_app` 强制判 `keep`——不再把「98 天没更新」误报成「98 天没打开」。
 - `blocked_reason` 是枚举：`needs_fda` / `needs_admin` / `sip` / `readonly_volume` / `in_use` /
   `functional_dependency`。`user_action` 写明人该怎么处理；「需要管理员密码」不算删不掉——那只是
   要人自己输一次密码。
@@ -293,11 +296,22 @@ Homebrew 用户：cask 提供 `diskwise` 命令（发新版起加入 `binary` �
 业务错误（被拒、过期、超限）以 `isError: true` 的结果返回并附下一步指引
 （例如 `plan_expired` → 重新 `plan_cleanup`）。
 
-**读不全时怎么办**：`disk_overview` 的每个位置带 `need_full_disk_access` / `need_admin`
-（读不到的目录**个数**，不是字节——读不到就没法编一个体积）。整体状态在 `access`：
-`has_full_disk_access`、`need_full_disk_access_dirs`、`need_admin_dirs`、`next_step`、`settings_url`。
-看到非 0 就告诉用户「这些目录读不到，所以报的体积是下限」，然后调 `open_access_settings`
-打开授权页。关键顺序：**用户勾完 → 重启 MCP server → 重扫**，macOS 只把授权给到新进程。
+**读不全时怎么办**：**所有扫描工具**（`disk_overview` / `scan_disk` / `scan_unused` /
+`scan_project_assets` / `scan_path`）的 `structuredContent.access` 都带 `partial`、
+`has_full_disk_access`、`need_full_disk_access_dirs`、`need_admin_dirs`、`unreadable_paths`
+（前 100 条具体路径；`scan_path` 的完整列表在 `report.need_full_disk_access_paths`）、
+`unreadable_path_count`、`next_step`、`settings_url`；文本开头统一有 `⚠ INCOMPLETE RESULT`
+警告块列出未扫到的具体路径。看到 `partial: true` 就明确告诉用户哪些目录没扫到、报的体积是下限。
+
+**自动请求授权**：上述工具默认 `request_access: true`——发现存在需要完全磁盘访问（FDA）的受阻
+目录时，会自动调起系统设置「完全磁盘访问权限」页（10 分钟冷却期内不重复弹窗，`settings_opened`
+表示本次是否真的打开了窗口，`auth_requested: true` 表示已发出请求；`force_request_access: true`
+可无视冷却再开一次）。不想自动开窗就传 `request_access: false`。注意：
+- 通过宿主客户端（如 WorkBuddy、Claude Code）拉起 MCP 时，TCC 权限可能记在**宿主 App** 名下，
+  需要给宿主 App（或 DiskWise，视归因而定）勾选完全磁盘访问。
+- FDA 对受保护目录（`~/Library/Messages`、`Mail`、`Safari` 等）的拦截errno 是 `EPERM`；少数 root
+  独占目录报 `EACCES`（`need_admin`），FDA 解决不了，需要管理员权限，工具会分开列出。
+- 授权后若当前 MCP 长驻进程仍报未授权，重启客户端里的 DiskWise MCP 连接再扫。
 `need_admin_dirs` 是 root 或其他用户才能读的（系统数据、别人的家目录），不归这个授权管，
 也不该删——如实报，别承诺能修。CLI 里同样的动作是 `diskwise grant-access`。
 

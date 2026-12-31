@@ -139,6 +139,25 @@ public struct AgentFailure: Codable {
     public let path: String
     public let reason: String
     public let detail: String?
+    /// 下一步该怎么处理（如权限不足时调 open_access_settings 并重启 MCP）
+    public let nextStep: String?
+    /// 整包失败（如目录里个别文件无权限）时，可拆开重试的直接子项路径
+    public let suggestedSubpaths: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case path, reason, detail
+        case nextStep = "next_step"
+        case suggestedSubpaths = "suggested_subpaths"
+    }
+
+    public init(path: String, reason: String, detail: String?,
+                nextStep: String? = nil, suggestedSubpaths: [String]? = nil) {
+        self.path = path
+        self.reason = reason
+        self.detail = detail
+        self.nextStep = nextStep
+        self.suggestedSubpaths = suggestedSubpaths
+    }
 }
 
 public struct AgentResult: Codable {
@@ -440,8 +459,8 @@ private func enTableURL() -> URL? {
     }
     // 打包版（含 brew 的 binary symlink——proc_pidpath 解析回 .app）：
     // 明确点名 en.lproj，不跟随系统语言，agent 拿到的永远是英文
-    if let u = Bundle.main.url(forResource: "Localizable", withExtension: "strings",
-                               subdirectory: "en.lproj") { return u }
+    if let u = appResourceURL(forResource: "Localizable", withExtension: "strings",
+                              subdirectory: "en.lproj") { return u }
     // swift run 的兜底：cwd 就是包根目录（与 safetyDBFileURL 同一条约定）
     let dev = "Sources/DiskCleaner/Resources/en.lproj/Localizable.strings"
     return FileManager.default.fileExists(atPath: dev) ? URL(fileURLWithPath: dev) : nil
@@ -499,8 +518,22 @@ public func enText(_ key: String) -> String? { enTable[key] }
 /// 遍历知识库条目（与缓存页同一个宇宙），量出每处的真实占盘。
 /// 产出的路径天然 exact；量到 0 的行不留——与缓存页同一条纪律，
 /// 那个 0 多半是「读不动」而不是「空」。
+public struct AgentScanReport {
+    public let items: [AgentItem]
+    /// 扫描过程中权限受阻（EPERM 需完全磁盘访问 / EACCES 需管理员）的目录路径
+    public let needFullDiskAccessPaths: [String]
+    public let needAdminPaths: [String]
+    /// 知识库里存在、但完全读不到或体积为 0 而被主清单省略的条目（明确告诉调用方它们没被量到）
+    public let unreadableTargets: [String]
+}
+
 public func agentScan(category: AgentCategory = .all, minBytes: Int64 = 0,
                       index: VerdictIndex = .shared) async -> [AgentItem] {
+    await agentScanReport(category: category, minBytes: minBytes, index: index).items
+}
+
+public func agentScanReport(category: AgentCategory = .all, minBytes: Int64 = 0,
+                            index: VerdictIndex = .shared) async -> AgentScanReport {
     let entries = loadSafetyEntries(from: safetyDBFileURL()).filter { e in
         switch category {
         case .all: return true
@@ -517,21 +550,29 @@ public func agentScan(category: AgentCategory = .all, minBytes: Int64 = 0,
             targets.append((e, u))
         }
     }
-    var sizes: [String: Int64] = [:]
-    await withTaskGroup(of: (String, Int64).self) { group in
+    var scans: [String: DirScan] = [:]
+    await withTaskGroup(of: (String, DirScan).self) { group in
         for t in targets {
             group.addTask {
-                (t.url.path, await pathStat(t.url).bytes)
+                (t.url.path, await pathStat(t.url))
             }
         }
-        for await (p, b) in group { sizes[p] = b }
+        for await (p, ds) in group { scans[p] = ds }
     }
     var out: [AgentItem] = []
+    var unreadableTargets: [String] = []
     for t in targets {
+        let ds = scans[t.url.path]
         let c = agentPipeline(t.url.path, index: index)
-        let item = agentItem(c, bytes: sizes[t.url.path] ?? 0)
-        if item.bytes > 0 && item.bytes >= minBytes { out.append(item) }
+        let item = agentItem(c, bytes: ds?.bytes ?? 0)
+        if item.bytes > 0 && item.bytes >= minBytes {
+            out.append(item)
+        } else if let ds, (!ds.needFullDiskAccess.isEmpty || !ds.needAdmin.isEmpty) {
+            unreadableTargets.append(item.path)
+        }
     }
+    var fdaPaths = Set(scans.values.flatMap(\.needFullDiskAccess))
+    var adminPaths = Set(scans.values.flatMap(\.needAdmin))
     // 签名发现补账：知识库没报过的引擎自管缓存按布局认——HF 模型仓可以长在
     // 任何项目的 var 里，词条追不上。与词条结果按路径去重：浅路径先记账，
     // 被盖住的深路径不再重报（~/.cache/huggingface/hub 不会在词条底下再出一条）。
@@ -542,11 +583,43 @@ public func agentScan(category: AgentCategory = .all, minBytes: Int64 = 0,
         covered.insert(p)
         guard category == .all || m.categories.contains(category) else { continue }
         let c = agentPipeline(p, index: index)
-        let item = agentItem(c, bytes: await pathStat(m.url).bytes)
+        let ds = await pathStat(m.url)
+        fdaPaths.formUnion(ds.needFullDiskAccess)
+        adminPaths.formUnion(ds.needAdmin)
+        let item = agentItem(c, bytes: ds.bytes)
         if item.bytes > 0 && item.bytes >= minBytes { out.append(item) }
     }
     out.sort { $0.bytes > $1.bytes }
-    return out
+    return AgentScanReport(items: out,
+                           needFullDiskAccessPaths: Array(fdaPaths).sorted(),
+                           needAdminPaths: Array(adminPaths).sorted(),
+                           unreadableTargets: unreadableTargets.sorted())
+}
+
+/// 权限失败时的下一步说明：分「完全磁盘访问（EPERM/TCC）」和「root 属主（EACCES/需管理员）」，
+/// 且明确 macOS 只在进程重开后才认新授权。
+public func permissionFailureNextStep() -> String {
+    let granted = fullDiskAccessGranted()
+    if granted {
+        return "Full Disk Access appears granted for this binary, but access was still refused. If this MCP was launched by a host app (e.g. WorkBuddy), macOS may attribute TCC permission to that host app: enable Full Disk Access for BOTH DiskWise and the host app, then QUIT AND REOPEN this MCP server. If the directory is owned by root (EACCES), Full Disk Access alone cannot read it — move it via Finder (authenticate) or use an admin shell."
+    }
+    return "Call open_access_settings to open System Settings › Full Disk Access, enable DiskWise (and the host app if it launched this MCP, e.g. WorkBuddy), then QUIT AND REOPEN this MCP server before retrying. Root-owned (EACCES) directories also need admin authentication."
+}
+
+/// 整包失败时，列出可以直接拆开重试的直接子项（非软链、属于允许范围、非保护路径本身）。
+public func suggestedSubpathsForFailure(_ path: String, reason: String) -> [String]? {
+    guard reason == "trash_failed" || reason == "permission_denied" else { return nil }
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
+    guard let kids = try? FileManager.default.contentsOfDirectory(atPath: path) else { return nil }
+    let subs = kids.sorted().map { (path as NSString).appendingPathComponent($0) }.filter { sub in
+        let u = URL(fileURLWithPath: sub).standardizedFileURL
+        guard !isProtected(u), isDeletable(u) else { return false }
+        var st = stat()
+        guard lstat(u.path, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { return false }
+        return true
+    }
+    return subs.isEmpty ? nil : Array(subs.prefix(20))
 }
 
 /// 单个路径的完整画像（只读，不动任何文件）。
@@ -669,17 +742,33 @@ public func agentExecute(planId: String, index: VerdictIndex = .shared,
                                             name: (c.url.path as NSString).lastPathComponent))
             trashedPaths.append(c.url.path)
         } catch let e as TrashError {
-            // 原因码对齐管线；其余归 trash_failed，系统原话放 detail
+            // 原因码对齐管线；权限类单独给 permission_denied 并附授权指引；其余归 trash_failed
             let reason: String
+            var nextStep: String? = nil
             switch e {
             case .protected: reason = AgentRefusal.protected.rawValue
             case .outsideAllowed: reason = AgentRefusal.outsideAllowed.rawValue
-            default: reason = "trash_failed"
+            case .permissionDenied:
+                reason = "permission_denied"
+                nextStep = permissionFailureNextStep()
+            default:
+                reason = "trash_failed"
+                nextStep = "Inspect detail; if some child items are unreadable, retry with the suggested_subpaths below."
             }
-            failed.append(AgentFailure(path: c.url.path, reason: reason, detail: e.detail))
+            failed.append(AgentFailure(
+                path: c.url.path, reason: reason, detail: e.detail,
+                nextStep: nextStep,
+                suggestedSubpaths: suggestedSubpathsForFailure(c.url.path, reason: reason)))
         } catch {
-            failed.append(AgentFailure(path: c.url.path, reason: "trash_failed",
-                                       detail: error.localizedDescription))
+            let permission = isPermissionError(error)
+            failed.append(AgentFailure(
+                path: c.url.path,
+                reason: permission ? "permission_denied" : "trash_failed",
+                detail: permission ? trashPermissionDetail(error) : error.localizedDescription,
+                nextStep: permission ? permissionFailureNextStep()
+                    : "Inspect detail; if some child items are unreadable, retry with the suggested_subpaths below.",
+                suggestedSubpaths: suggestedSubpathsForFailure(c.url.path,
+                                                               reason: permission ? "permission_denied" : "trash_failed")))
         }
     }
     if !trashed.isEmpty {

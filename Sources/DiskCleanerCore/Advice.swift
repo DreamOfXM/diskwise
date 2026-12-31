@@ -113,10 +113,23 @@ public struct UnusedReport: Encodable {
     /// 最该动手的三五件事，人话。
     public let topActions: [String]
     public let notes: [String]
+    /// 扫描过程中因权限（EPERM/EACCES）没能读到的目录路径——明确告诉调用方哪里没扫到
+    public let unreadablePaths: [String]
 
     enum CodingKeys: String, CodingKey {
         case scope, items, totals, notes
         case topActions = "top_actions"
+        case unreadablePaths = "unreadable_paths"
+    }
+
+    public init(scope: [String], items: [UnusedItem], totals: [String: Int64],
+                topActions: [String], notes: [String], unreadablePaths: [String] = []) {
+        self.scope = scope
+        self.items = items
+        self.totals = totals
+        self.topActions = topActions
+        self.notes = notes
+        self.unreadablePaths = unreadablePaths
     }
 }
 
@@ -264,7 +277,14 @@ public enum AdviceScanner {
         }
         var seenPaths = Set<String>()
         let unique = filtered.filter { seenPaths.insert($0.path).inserted }
-        let items = await measure(unique, now: now, staleDays: staleDays)
+        let (measuredItems, measuredUnreadable) = await measure(unique, now: now, staleDays: staleDays)
+        // 根目录本身直接 EPERM 的（例如整个 ~/Library/Mail 被 TCC 挡住、没进候选测量）也一并列出
+        var rootBlocked = measuredUnreadable
+        for r in scope {
+            let err = probeErrno(r)
+            if err == EPERM || err == EACCES { rootBlocked.insert(r) }
+        }
+        let items = measuredItems
             // 系统缓存即使量出 0 字节也保留：0 的含义常常是「没权限量」，
             // 不是「空的」。把这条藏起来，用户就永远不知道那里可能有几十 G。
             .filter { $0.physicalBytes >= minBytes || $0.kind == "system_index" || $0.kind == "version_history" }
@@ -272,22 +292,25 @@ public enum AdviceScanner {
 
         let totals = totalsOf(items)
         let actions = topActions(items, totals: totals)
-        let notes = [
-            "RECOMMENDATIONS ONLY — nothing is deleted. 'safe' items can go without losing anything; "
-                + "'review' items are probably unused but hold data (conversations, backups, old projects) "
-                + "so a human should look first; 'keep' and 'blocked' explain why not.",
-            "Sizes are PHYSICAL bytes (st_blocks x 512) — the space you actually get back. "
-                + "logical_bytes is the sum of file sizes; when it is much larger than physical_bytes the "
-                + "item is sparse (VM disks, preallocated databases) and deleting it frees far less than it claims.",
-            "stale_basis says what 'stale_days' was computed from. container_date means the judgement used "
-                + "the backup/snapshot's own date, because files inside a snapshot keep their original old "
-                + "timestamps (using file mtime there would call a fresh backup 'years old').",
-            "This layer covers what scan_disk cannot: apps, session history, backups, duplicate tool "
-                + "versions, installers, orphan projects. For caches use scan_disk; for assets inside "
-                + "projects (node_modules, .venv, model weights) use scan_project_assets.",
-        ]
+        let n1: String = "RECOMMENDATIONS ONLY — nothing is deleted. 'safe' items can go without losing anything; "
+            + "'review' items are probably unused but hold data (conversations, backups, old projects) "
+            + "so a human should look first; 'keep' and 'blocked' explain why not."
+        let n2: String = "Sizes are PHYSICAL bytes (st_blocks x 512) — the space you actually get back. "
+            + "logical_bytes is the sum of file sizes; when it is much larger than physical_bytes the "
+            + "item is sparse (VM disks, preallocated databases) and deleting it frees far less than it claims."
+        let n3: String = "stale_basis says what 'stale_days' was computed from. container_date means the judgement used "
+            + "the backup/snapshot's own date, because files inside a snapshot keep their original old "
+            + "timestamps (using file mtime there would call a fresh backup 'years old')."
+        let n4: String = "For unused_app items, 'review' is ONLY given when stale_basis == last_used_date. When macOS "
+            + "does not report last-used, stale_basis is file_mtime (last install/update date), verdict "
+            + "is keep, and stale_days is the file age — NEVER describe it as 'days since last opened'."
+        let n5: String = "This layer covers what scan_disk cannot: apps, session history, backups, duplicate tool "
+            + "versions, installers, orphan projects. For caches use scan_disk; for assets inside "
+            + "projects (node_modules, .venv, model weights) use scan_project_assets."
+        let notes: [String] = [n1, n2, n3, n4, n5]
         return UnusedReport(scope: scope, items: items, totals: totals,
-                            topActions: actions, notes: notes)
+                            topActions: actions, notes: notes,
+                            unreadablePaths: rootBlocked.sorted())
     }
 
     // MARK: - 候选发现
@@ -626,8 +649,9 @@ public enum AdviceScanner {
     // MARK: - 测量与判定
 
     private static func measure(_ cands: [Candidate], now: Date,
-                                staleDays: Int) async -> [UnusedItem] {
+                                staleDays: Int) async -> ([UnusedItem], Set<String>) {
         var out: [UnusedItem] = []
+        var unreadable = Set<String>()
         var i = 0
         while i < cands.count {
             let wave = Array(cands[i..<min(i + 6, cands.count)])
@@ -644,9 +668,23 @@ public enum AdviceScanner {
             }
             for (c, scan) in measured {
                 out.append(judge(c, scan: scan, now: now, staleDays: staleDays))
+                unreadable.formUnion(scan.needFullDiskAccess)
+                unreadable.formUnion(scan.needAdmin)
             }
         }
-        return out
+        return (out, unreadable)
+    }
+
+    /// 自检专用：用指定的「上次打开时间」和「文件最新修改时间」直接走 unused_app 判定，
+    /// 不依赖 Spotlight（mdls 在测试机上不可控）。产品代码请走 `scan`。
+    public static func evaluateAppCandidate(path: String, name: String,
+                                            newestFileDate: Date?, lastUsedDate: Date?,
+                                            staleDays: Int = 90, now: Date = Date()) -> UnusedItem {
+        let c = Candidate(path: path, name: name, kind: "unused_app", regenerable: false,
+                          restore: nil, whyHint: "", useContainerDate: false,
+                          lastUsed: lastUsedDate, version: nil, groupKey: nil)
+        let scan = DirScan(bytes: 1_000_000, logicalBytes: 1_000_000, files: 1, newest: newestFileDate)
+        return judge(c, scan: scan, now: now, staleDays: staleDays)
     }
 
     /// 一条候选怎么判。顺序即优先级：先看「能不能动」，再看「该不该动」。
@@ -731,7 +769,13 @@ public enum AdviceScanner {
             case "session_history":
                 verdict = days >= max(60, staleDays) ? .review : .keep
             case "unused_app":
-                verdict = days >= max(90, staleDays) ? .review : .keep
+                // 没有可靠 last_used_date 时，file_mtime 只是「上次装/更新」的时间：
+                // 天天在用的微信也可能 98 天没改过 bundle。宁可留在 keep，绝不猜成「久未使用」。
+                if basis == .lastUsedDate {
+                    verdict = days >= max(90, staleDays) ? .review : .keep
+                } else {
+                    verdict = .keep
+                }
             case "orphan_project":
                 verdict = days >= max(180, staleDays) ? .review : .keep
             case "orphan_app_data":
@@ -754,12 +798,19 @@ public enum AdviceScanner {
         let sparse = scan.logicalBytes > 0 && scan.bytes > 0
             && Double(scan.bytes) / Double(scan.logicalBytes) < 0.5
         var why = c.whyHint
-        if basis == .containerDate {
+        if c.kind == "unused_app" {
+            if basis == .lastUsedDate {
+                why = "Launch-services last-open date says this app was last opened \(days)d ago "
+                    + "(\(dateStr ?? "?"))." + (running ? " (currently running)" : "")
+            } else if basis == .fileMtime {
+                why = "macOS did NOT report a reliable last-open date, so unused status is UNKNOWN "
+                    + "and this app is kept out of the review list. The \(days)d figure is the age of its "
+                    + "bundle files (last install/update on \(dateStr ?? "?")), NOT days since it was last opened."
+            } else {
+                why = "No reliable timestamp is available for this app; nothing is claimed about when it was last used."
+            }
+        } else if basis == .containerDate {
             why += " Judged by the container's date (\(days)d), not by the old timestamps inside."
-        }
-        if basis == .fileMtime && c.kind == "unused_app" {
-            why += " macOS did not report when this app was last opened, so the age comes from when "
-                + "its files last changed — an update resets that, so treat the age as an upper bound."
         }
         if days < 0 {
             why += " No reliable timestamp could be read, so nothing is claimed about age."
